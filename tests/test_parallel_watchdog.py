@@ -579,9 +579,9 @@ def test_tc_pw_07_watchdog_first_section_preserved_verbatim():
     )
 
 
-def test_tc_pw_08_plugin_yaml_version_is_0_3_0():
+def test_tc_pw_08_plugin_yaml_version_is_0_3_1():
     """TC-PW-08: plugin.yaml advertises the prompt-only release 0.2.1."""
     manifest = _PLUGIN_FILE.read_text(encoding="utf-8")
 
-    assert "version: 0.3.0" in manifest
+    assert "version: 0.3.1" in manifest
     assert "version: 0.2.0" not in manifest

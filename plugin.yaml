@@ -1,7 +1,7 @@
 name: a0_parallel_watchdog
 title: Parallel Watchdog
-description: Wake idle parent agents when parallel jobs reach a terminal state (success, error, timeout, cancelled), inject a watchdog-first async-dispatch rule into the agent system prompt, and override the core parallel tool prompt with an async-first rule for call_subordinate dispatch — job_loop tick + system_prompt extensions + plugin prompt override.
-version: 0.3.0
+description: Wake idle parent agents when parallel jobs reach a terminal state (success, error, timeout, cancelled) and inject a watchdog-first async-dispatch rule into the agent system prompt — job_loop tick + system_prompt extensions via the plugin prompt.
+version: 0.3.1
 settings_sections: []
 per_project_config: false
 per_agent_config: false
