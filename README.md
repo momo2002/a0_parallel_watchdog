@@ -51,6 +51,13 @@ The section text lives in the editable file `prompts/agent.system.watchdog.md`
 an inline fallback constant covers a missing or unreadable file —
 `Extension.execute` never raises.
 
+Since v0.3.2 the same prompt file also carries a "Long-running terminal
+commands" section: operations expected to run longer than ~1 minute go through
+`parallel` job mode (`wait: false`) with a heartbeat, an explicit
+`[POLL-RESULT]` end marker, and artifacts written to files — timeouts only
+segment output reading, they do not kill the job, and the watchdog wakes the
+agent on completion.
+
 ## Install
 
 Clone or copy this directory into your Agent Zero plugins folder:
