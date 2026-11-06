@@ -50,3 +50,22 @@ dispatched asynchronously as a whole.
   }
 }
 ~~~
+
+### Long-running terminal commands: background job, not busy-wait
+
+For non-interactive operations expected to run longer than ~1 minute (test
+suites, cluster-state waits, builds), do NOT hold the thread on
+`runtime:output` — dispatch through `parallel` so the watchdog wakes you:
+
+```
+parallel(tool_calls=[code_execution_tool(...)], wait=false)
+```
+
+Code jobs land in the same job registry as subordinate jobs, so the watchdog
+wakes you on completion exactly the same way. Timeouts do NOT kill a job-mode
+command — they only segment output reading. Keep the command self-contained:
+- emit a heartbeat line every ~10 s so the collected result stays readable
+- finish with an explicit marker: echo "[POLL-RESULT] exit=$EXIT"
+- write artifacts (logs, exit codes) to files; exit with the operation's code
+- await timeout (300 s default) only caps YOUR waiting, not the job — re-await
+  the same job_id later instead of restarting the command

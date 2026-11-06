@@ -33,7 +33,7 @@ def test_watchdog_prompt_contains_long_running_commands_section() -> None:
     content = WATCHDOG.read_text(encoding="utf-8")
     assert "### Long-running terminal commands" in content
     section = content.split("### Long-running terminal commands", 1)[1]
-    assert "wait: false" in section
+    assert "wait: false" in section or "wait=false" in section
     assert "code_execution_tool" in section
     assert "[POLL-RESULT]" in section
     assert "heartbeat" in section
