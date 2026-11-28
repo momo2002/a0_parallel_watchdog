@@ -25,8 +25,10 @@ module is loaded via importlib from file — exactly the way
 sys.modules registration, no collision with the PyPI ``watchdog``).
 """
 
+import ast
 import importlib.util
 import inspect
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -599,11 +601,12 @@ def test_tc_pw_07_watchdog_first_section_preserved_verbatim():
     )
 
 
-def test_tc_pw_08_plugin_yaml_version_is_0_3_3():
-    """TC-PW-08: plugin.yaml advertises the release 0.3.3."""
+def test_tc_pw_08_plugin_yaml_version_is_0_4_0():
+    """TC-PW-08: plugin.yaml advertises the release 0.4.0."""
     manifest = _PLUGIN_FILE.read_text(encoding="utf-8")
 
-    assert "version: 0.3.3" in manifest
+    assert "version: 0.4.0" in manifest
+    assert "version: 0.3.3" not in manifest
     assert "version: 0.3.2" not in manifest
     assert "version: 0.2.0" not in manifest
 
@@ -777,3 +780,472 @@ async def test_tc_pw_14_deferred_jobs_do_not_starve_ready_sibling():
     assert len(ready.communicate_calls) == 1
     assert busy.communicate_calls == []
     assert report.deferred == WATCHDOG.MAX_WAKES_PER_TICK + 2
+
+
+# ----------------------------------------------------------------------------
+# max_wall_seconds hard fuse (v0.4.0)
+# ----------------------------------------------------------------------------
+
+
+@dataclass
+class WorkerStub:
+    """Stub worker context: records ``kill_process`` and ``reset`` calls.
+
+    ``reset`` must never be called by the fuse (child forensics must
+    survive a wall-timeout).
+    """
+
+    kill_calls: int = 0
+    reset_calls: int = 0
+    kill_error: Exception | None = None
+
+    def kill_process(self) -> None:
+        self.kill_calls += 1
+        if self.kill_error is not None:
+            raise self.kill_error
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+
+
+@dataclass
+class DeferredStub:
+    """Stub DeferredTask: ``is_alive`` probe plus recorded ``kill`` calls."""
+
+    alive: bool = True
+    kill_calls: int = 0
+    kill_error: Exception | None = None
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def kill(self) -> None:
+        self.kill_calls += 1
+        if self.kill_error is not None:
+            raise self.kill_error
+
+
+@dataclass
+class LogItemStub:
+    """Stub LogItem: records every ``update`` call."""
+
+    updates: list[dict[str, Any]] = field(default_factory=list)
+
+    def update(self, **kwargs: Any) -> None:
+        self.updates.append(dict(kwargs))
+
+
+def make_wall_job(
+    job_id: str = "job-wall-1",
+    *,
+    state: JobState = "running",
+    started_at: float | None = 100.0,
+    created_at: float = 50.0,
+    completed_at: float | None = None,
+    worker_context_id: str | None = "workerctx-wall",
+    parent_context_id: str = "parent1",
+    deferred_task: Any = None,
+    log_item: Any = None,
+) -> ParallelJob:
+    """Deterministic non-terminal job with explicit wall-clock timestamps."""
+    return ParallelJob(
+        id=job_id,
+        parent_context_id=parent_context_id,
+        index=0,
+        tool_name="call_subordinate",
+        tool_args={"message": "wall test"},
+        kind="subordinate",
+        state=state,
+        created_at=created_at,
+        started_at=started_at,
+        completed_at=completed_at,
+        error=None,
+        worker_context_id=worker_context_id,
+        deferred_task=deferred_task,
+        log_item=log_item,
+    )
+
+
+def no_config(_context: Any) -> dict[str, Any] | None:
+    """Hermetic config seam: no plugin config -> default fuse limit."""
+    return None
+
+
+async def test_tc_pw_15_running_job_over_wall_limit_is_killed_and_wakes():
+    """TC-PW-15: a running job past the default 3600 s fuse is transitioned
+    to ``timeout``, both the worker process and the deferred task are
+    killed, ``reset`` is NEVER called, and the parent is woken in the same
+    tick with a wall-timeout message."""
+    worker = WorkerStub()
+    deferred = DeferredStub(alive=True)
+    log_item = LogItemStub()
+    job = make_wall_job(deferred_task=deferred, log_item=log_item)
+    parent = context_with({"j1": job})
+    lookup = {
+        "parent1": parent,
+        "workerctx-wall": worker,
+    }.get
+
+    report = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=lookup,
+        config_get=no_config,
+        now_fn=lambda: 3800.0,
+        workflow_wall_limit_fn=lambda job_id: None,
+    )
+
+    assert deferred.kill_calls == 1
+    assert worker.kill_calls == 1
+    assert job.state == "timeout"
+    assert job.completed_at == 3800.0
+    assert "exceeded max_wall_seconds" in str(job.error)
+    assert report.timed_out == 1
+    assert report.woken == 1
+    assert len(parent.communicate_calls) == 1
+    text = parent.communicate_calls[0].message
+    assert "timed out" in text
+    assert "exceeded max_wall_seconds" in text
+    assert "context_id=workerctx-wall" in text
+    assert log_item.updates == [
+        {"temp": False, "heading": "Parallel call_subordinate [timeout]"}
+    ]
+    assert worker.reset_calls == 0
+
+
+async def test_tc_pw_16_running_job_below_wall_limit_is_untouched():
+    """TC-PW-16: a running job below the fuse (3599 s of the default
+    3600 s) is left alone: no kill, no state change, no wake."""
+    worker = WorkerStub()
+    deferred = DeferredStub(alive=True)
+    job = make_wall_job(deferred_task=deferred)
+    parent = context_with({"j1": job})
+    lookup = {"parent1": parent, "workerctx-wall": worker}.get
+
+    report = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=lookup,
+        config_get=no_config,
+        now_fn=lambda: 3699.0,
+        workflow_wall_limit_fn=lambda job_id: None,
+    )
+
+    assert job.state == "running"
+    assert job.completed_at is None
+    assert job.error is None
+    assert deferred.kill_calls == 0
+    assert worker.kill_calls == 0
+    assert worker.reset_calls == 0
+    assert parent.communicate_calls == []
+    assert report.timed_out == 0
+    assert report.woken == 0
+    assert getattr(job, "wake_reported", False) is False
+
+
+async def test_tc_pw_17_disabled_and_invalid_config_values():
+    """TC-PW-17: ``0`` / negative / ``None`` disable the fuse completely (a
+    job at 99999 s is never killed); invalid values (``True``, ``"bad"``,
+    NaN, inf) fall back to ``DEFAULT_MAX_WALL_SECONDS`` so a typo cannot
+    silently disable the fuse."""
+    for disabled in (0, -10, None):
+        deferred = DeferredStub(alive=True)
+        job = make_wall_job(job_id=f"job-disabled-{disabled!r}", deferred_task=deferred)
+        parent = context_with({"j1": job})
+
+        report = await WATCHDOG.tick(
+            contexts=[parent],
+            context_get=registry_of(parent).get,
+            config_get=lambda _ctx, value=disabled: {"max_wall_seconds": value},
+            now_fn=lambda: 99999.0,
+            workflow_wall_limit_fn=lambda job_id: None,
+        )
+
+        assert job.state == "running"
+        assert deferred.kill_calls == 0
+        assert job.completed_at is None
+        assert report.timed_out == 0
+        assert report.woken == 0
+
+    for invalid in (True, "bad", float("nan"), float("inf")):
+        deferred = DeferredStub(alive=True)
+        job = make_wall_job(job_id=f"job-invalid-{invalid!r}", deferred_task=deferred)
+        parent = context_with({"j1": job})
+
+        report = await WATCHDOG.tick(
+            contexts=[parent],
+            context_get=registry_of(parent).get,
+            config_get=lambda _ctx, value=invalid: {"max_wall_seconds": value},
+            now_fn=lambda: 3800.0,
+            workflow_wall_limit_fn=lambda job_id: None,
+        )
+
+        assert job.state == "timeout"
+        assert deferred.kill_calls == 1
+        assert report.timed_out == 1
+
+
+def test_tc_pw_17b_resolve_max_wall_seconds_contract():
+    """TC-PW-17b: the resolver honours the documented value semantics
+    (missing key -> default, ``None`` -> disabled, non-finite/bool/garbage
+    -> default, non-positive -> disabled)."""
+    assert WATCHDOG.DEFAULT_MAX_WALL_SECONDS == 3600.0
+    assert WATCHDOG.resolve_max_wall_seconds(None) == 3600.0
+    assert WATCHDOG.resolve_max_wall_seconds({}) == 3600.0
+    assert WATCHDOG.resolve_max_wall_seconds({"max_wall_seconds": None}) is None
+    assert WATCHDOG.resolve_max_wall_seconds({"max_wall_seconds": 0}) is None
+    assert WATCHDOG.resolve_max_wall_seconds({"max_wall_seconds": -10}) is None
+    assert WATCHDOG.resolve_max_wall_seconds({"max_wall_seconds": True}) == 3600.0
+    assert WATCHDOG.resolve_max_wall_seconds({"max_wall_seconds": "bad"}) == 3600.0
+    assert WATCHDOG.resolve_max_wall_seconds({"max_wall_seconds": "7200"}) == 7200.0
+    assert WATCHDOG.resolve_max_wall_seconds({"max_wall_seconds": 1800.5}) == 1800.5
+
+
+async def test_tc_pw_18_cancelled_error_race_restores_timeout_state():
+    """TC-PW-18: killing ``deferred_task`` makes the background coroutine
+    overwrite ``job.state = "cancelled"``. With a busy parent the timeout
+    wake is deferred; the next idle tick restores the timeout state and
+    delivers the wall-timeout wake exactly once."""
+    job = make_wall_job(deferred_task=DeferredStub(alive=True))
+    parent = BusyContext(id="parent1", running=True)
+    parent.data[PARALLEL_JOBS_KEY] = {"j1": job}
+    get = registry_of(parent).get
+
+    report1 = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=no_config,
+        now_fn=lambda: 3800.0,
+        workflow_wall_limit_fn=lambda job_id: None,
+    )
+
+    assert report1.timed_out == 1
+    assert report1.deferred == 1
+    assert report1.woken == 0
+    assert parent.communicate_calls == []
+    assert job.state == "timeout"
+
+    # background coroutine catches CancelledError and overwrites the state
+    job.state = "cancelled"
+    job.error = "Parallel job was cancelled."
+
+    parent.running = False
+    report2 = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=no_config,
+        now_fn=lambda: 3860.0,
+        workflow_wall_limit_fn=lambda job_id: None,
+    )
+
+    assert job.state == "timeout"
+    assert "exceeded max_wall_seconds" in str(job.error)
+    assert report2.timed_out == 0
+    assert report2.woken == 1
+    assert len(parent.communicate_calls) == 1
+    text = parent.communicate_calls[0].message
+    assert "timed out" in text
+    assert "exceeded max_wall_seconds" in text
+
+
+def _write_workflow_state(
+    projects_root: Path,
+    run_name: str,
+    state: str,
+    job_id: str,
+    wall_limit_seconds: float | None,
+    finished_at: float | None = None,
+) -> None:
+    """Write one synthetic workflow run state.json under a projects root."""
+    run_dir = projects_root / "proj1" / ".workflows" / "runs" / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    entry: dict[str, Any] = {
+        "status": "running",
+        "finished_at": finished_at,
+    }
+    if wall_limit_seconds is not None:
+        entry["wall_limit_seconds"] = wall_limit_seconds
+    payload = {"state": state, "jobs": {job_id: entry}}
+    (run_dir / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+async def test_tc_pw_19_workflow_wall_limit_override(tmp_path, monkeypatch):
+    """TC-PW-19: an active workflow run with ``wall_limit_seconds`` extends
+    the fuse by ``WORKFLOW_EXTENSION_GRACE_SECONDS`` (5400 + 300); a
+    CLOSED/ABORTED run or an already finished job entry does not extend."""
+    monkeypatch.setenv("WF_PROJECTS_ROOT", str(tmp_path))
+
+    job_id = "job-wf-1"
+    _write_workflow_state(tmp_path, "run-active", "RUNNING", job_id, 5400)
+
+    # 4200 s: past the 3600 s base but inside 5400 + 300 -> extended, no kill.
+    deferred = DeferredStub(alive=True)
+    job = make_wall_job(job_id=job_id, started_at=0.0, deferred_task=deferred)
+    parent = context_with({"j1": job})
+    lookup = {"parent1": parent}.get
+
+    report = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=lookup,
+        config_get=no_config,
+        now_fn=lambda: 4200.0,
+    )
+
+    assert job.state == "running"
+    assert deferred.kill_calls == 0
+    assert report.timed_out == 0
+    assert report.woken == 0
+
+    # 5700 s elapsed: exactly at 5400 + 300 -> the fuse fires.
+    report2 = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=lookup,
+        config_get=no_config,
+        now_fn=lambda: 5700.0,
+    )
+
+    assert job.state == "timeout"
+    assert deferred.kill_calls == 1
+    assert report2.timed_out == 1
+    assert report2.woken == 1
+
+    # A CLOSED run does not extend the limit.
+    _write_workflow_state(tmp_path, "run-active", "CLOSED", job_id, 5400)
+    closed_job = make_wall_job(
+        job_id=job_id, started_at=0.0, deferred_task=DeferredStub()
+    )
+    closed_parent = context_with({"j1": closed_job})
+    report3 = await WATCHDOG.tick(
+        contexts=[closed_parent],
+        context_get={"parent1": closed_parent}.get,
+        config_get=no_config,
+        now_fn=lambda: 4200.0,
+    )
+    assert closed_job.state == "timeout"
+    assert report3.timed_out == 1
+
+    # An ABORTED run does not extend the limit either.
+    _write_workflow_state(tmp_path, "run-active", "ABORTED", job_id, 5400)
+    aborted_job = make_wall_job(
+        job_id=job_id, started_at=0.0, deferred_task=DeferredStub()
+    )
+    aborted_parent = context_with({"j1": aborted_job})
+    report4 = await WATCHDOG.tick(
+        contexts=[aborted_parent],
+        context_get={"parent1": aborted_parent}.get,
+        config_get=no_config,
+        now_fn=lambda: 4200.0,
+    )
+    assert aborted_job.state == "timeout"
+    assert report4.timed_out == 1
+
+    # A finished job entry inside an active run does not extend the limit.
+    _write_workflow_state(
+        tmp_path, "run-active", "RUNNING", job_id, 5400, finished_at=4100.0
+    )
+    finished_job = make_wall_job(
+        job_id=job_id, started_at=0.0, deferred_task=DeferredStub()
+    )
+    finished_parent = context_with({"j1": finished_job})
+    report5 = await WATCHDOG.tick(
+        contexts=[finished_parent],
+        context_get={"parent1": finished_parent}.get,
+        config_get=no_config,
+        now_fn=lambda: 4200.0,
+    )
+    assert finished_job.state == "timeout"
+    assert report5.timed_out == 1
+
+
+def test_tc_pw_19b_lookup_workflow_wall_limit_helper(tmp_path):
+    """TC-PW-19b: the helper returns the max extension across active runs
+    and degrades to ``None`` for a missing projects root."""
+    job_id = "job-wf-helper"
+    _write_workflow_state(tmp_path, "run-a", "RUNNING", job_id, 5400)
+    _write_workflow_state(tmp_path, "run-b", "RUNNING", job_id, 7200)
+    _write_workflow_state(tmp_path, "run-c", "RUNNING", "other-job", 99999)
+
+    best = WATCHDOG._lookup_workflow_wall_limit(job_id, projects_root=tmp_path)
+    assert best == 7200 + WATCHDOG.WORKFLOW_EXTENSION_GRACE_SECONDS
+
+    missing = WATCHDOG._lookup_workflow_wall_limit(
+        job_id, projects_root=tmp_path / "does-not-exist"
+    )
+    assert missing is None
+
+
+async def test_tc_pw_20_failing_kill_and_config_never_raise():
+    """TC-PW-20: a raising ``config_get``, ``kill_process`` or
+    ``deferred_task.kill`` never escapes ``tick()``; the job still reaches
+    ``timeout`` and the parent is still woken."""
+
+    def boom_config(_context: Any) -> Any:
+        raise RuntimeError("config boom")
+
+    worker = WorkerStub(kill_error=RuntimeError("kill_process boom"))
+    deferred = DeferredStub(alive=True, kill_error=RuntimeError("kill boom"))
+    job = make_wall_job(deferred_task=deferred)
+    parent = context_with({"j1": job})
+    lookup = {"parent1": parent, "workerctx-wall": worker}.get
+
+    report = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=lookup,
+        config_get=boom_config,
+        now_fn=lambda: 3800.0,
+        workflow_wall_limit_fn=lambda job_id: None,
+    )
+
+    assert worker.kill_calls == 1
+    assert deferred.kill_calls == 1
+    assert job.state == "timeout"
+    assert report.timed_out == 1
+    assert report.woken == 1
+    assert len(parent.communicate_calls) == 1
+
+
+async def test_tc_pw_20b_failing_workflow_lookup_never_raise():
+    """TC-PW-20b: a raising workflow limit seam degrades to the base limit
+    instead of propagating out of ``tick()``."""
+
+    def boom_limit(_job_id: str) -> float | None:
+        raise RuntimeError("workflow boom")
+
+    deferred = DeferredStub(alive=True)
+    job = make_wall_job(deferred_task=deferred)
+    parent = context_with({"j1": job})
+
+    report = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=registry_of(parent).get,
+        config_get=no_config,
+        now_fn=lambda: 3800.0,
+        workflow_wall_limit_fn=boom_limit,
+    )
+
+    assert job.state == "timeout"
+    assert deferred.kill_calls == 1
+    assert report.timed_out == 1
+
+
+def test_tc_pw_21_static_guards_for_extension_loading_and_config():
+    """TC-PW-21: no module under ``extensions/`` uses PEP 563 postponed
+    annotations (import statements are checked via AST — a prose mention in
+    a docstring is fine), ``default_config.yaml`` ships the 3600 s default,
+    and the plugin has no ``webui`` directory."""
+    extensions_dir = _REPO_ROOT / "extensions"
+    offenders: list[str] = []
+    for path in extensions_dir.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                names = {alias.name for alias in node.names}
+                if "annotations" in names:
+                    offenders.append(str(path.relative_to(_REPO_ROOT)))
+    assert offenders == []
+
+    default_config = (_REPO_ROOT / "default_config.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "max_wall_seconds: 3600" in default_config
+
+    assert not (_REPO_ROOT / "webui").exists()
+

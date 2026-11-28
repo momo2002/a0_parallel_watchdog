@@ -4,8 +4,8 @@ Framework seam: ``helpers.job_loop.scheduler_tick`` (~60 s) calls
 ``call_extensions_async("job_loop")``. This extension then scans
 ``context.data["_parallel_jobs"]`` of every live (parent) context and wakes
 the idle parent when a job has finished in a terminal state (D19-A errata:
-ANY terminal state — ``success``/``error``/``timeout``/``cancelled``) without
-the ``wake_reported`` flag — otherwise the parent only learns about it from
+ANY terminal state - ``success``/``error``/``timeout``/``cancelled``) without
+the ``wake_reported`` flag - otherwise the parent only learns about it from
 [EXTRAS] on a manual await (~15 min), and a ``success`` result sits
 uncollected until a human writes.
 
@@ -13,21 +13,35 @@ Wake: ``AgentContext.get(job.parent_context_id).communicate(UserMessage(...))``
 with content: job_id, error, resume instruction (``call_subordinate`` with the
 worker's ``context_id``, ``reset:false``, after inspecting ``git log``/``find``
 in the worker tree). The ``wake_reported`` marker is set ONLY after a
-successful ``communicate`` — a failed deliver means a retry on the next tick
+successful ``communicate`` - a failed deliver means a retry on the next tick
 (idempotency: one incident = one wake).
 
+v0.4.0 adds a hard wall-clock fuse (``max_wall_seconds``, default 3600 s): a
+non-terminal job whose elapsed time reaches the effective limit is terminated
+(worker process + deferred task) and stamped as ``timeout`` so the wake path
+reports it in the same tick. An active ``.workflows`` run may extend the limit
+for its own job (``wall_limit_seconds`` plus a grace window). Child forensics
+survive: the fuse never resets the worker context, never removes the child
+context and never deletes its chat or working tree.
+
 HARD CONTRACT (the _roman_transport pattern): ``Extension.execute`` runs in
-the LIVE agent process — it must NEVER raise; every tick failure is logged
+the LIVE agent process - it must NEVER raise; every tick failure is logged
 and comes back on the next tick.
 
-Note: ``from __future__ import annotations`` is FORBIDDEN here — the framework
-loader (helpers.modules.import_module) does not register this module in
-sys.modules, so PEP 563 postponed annotations crash ``@dataclass``
-(incident 2026-10-03, commit 622a0fa _roman_transport).
+Note: PEP 563 postponed annotations (a ``__future__`` annotations import) are
+FORBIDDEN here - the framework loader (helpers.modules.import_module) does
+not register this module in sys.modules, so postponed annotations crash
+``@dataclass`` (incident 2026-10-03, commit 622a0fa _roman_transport). Native
+Python 3.12 annotation syntax is used throughout.
 """
 
-from collections.abc import Callable, Iterable
+import json
+import math
+import os
+import time
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from helpers import extension
@@ -38,7 +52,7 @@ from helpers.parallel_tools import (
 )
 from helpers.print_style import PrintStyle
 
-# D19-A errata (in-vivo review 2026-10-11): wake on EVERY terminal state —
+# D19-A errata (in-vivo review 2026-10-11): wake on EVERY terminal state -
 # an idle parent (after a wait:false dispatch) would never collect even a
 # success result until a human writes.
 WAKE_STATES = set(TERMINAL_STATES)
@@ -58,6 +72,27 @@ STATE_LABELS = {
     "success": "finished successfully",
 }
 
+# --- wall-clock fuse (v0.4.0) -------------------------------------------
+PLUGIN_NAME = "a0_parallel_watchdog"
+DEFAULT_MAX_WALL_SECONDS: float = 3600.0
+WORKFLOW_EXTENSION_GRACE_SECONDS: float = 300.0
+WALL_TIMEOUT_MARKER_ATTR = "_watchdog_wall_timed_out"
+WALL_TIMEOUT_ERROR_ATTR = "_watchdog_wall_timeout_error"
+MAX_WORKFLOW_STATE_BYTES = 1024 * 1024
+
+DEFAULT_PROJECTS_ROOT = "/a0/usr/projects"
+WORKFLOW_STATE_GLOB = "*/.workflows/runs/*/state.json"
+INACTIVE_WORKFLOW_STATES = {"CLOSED", "ABORTED"}
+ACTIVE_JOB_STATUSES = {None, "running", "queued", "pending"}
+
+
+def _log(message: str) -> None:
+    """Log a watchdog warning without ever raising (live-loop contract)."""
+    try:
+        PrintStyle.warning(f"parallel-watchdog: {message}")
+    except Exception:  # noqa: BLE001 - logging must never break a tick
+        pass
+
 
 @dataclass
 class TickReport:
@@ -69,6 +104,7 @@ class TickReport:
     deferred: int = 0
     dropped: int = 0
     errors: int = 0
+    timed_out: int = 0
 
     @property
     def checked(self) -> int:
@@ -97,10 +133,80 @@ def _default_contexts() -> list[Any]:
 
 
 def _default_context_get(context_id: str) -> Any:
-    """Default seam: parent context lookup by id."""
+    """Default seam: context lookup by id (parent or worker)."""
     from agent import AgentContext
 
     return AgentContext.get(context_id)
+
+
+def _default_now() -> float:
+    """Default clock seam (wall-clock seconds)."""
+    return time.time()
+
+
+def _default_config_get(context: Any) -> Mapping[str, Any] | None:
+    """Default config seam: the plugin config for the given context.
+
+    Returns the plugin configuration mapping (``default_config.yaml``
+    underneath) or ``None`` when it cannot be resolved. Never raises.
+    """
+    try:
+        from helpers import plugins
+
+        agent = getattr(context, "agent0", None)
+        result = plugins.get_plugin_config(PLUGIN_NAME, agent=agent)
+        if isinstance(result, Mapping):
+            return result
+        return None
+    except Exception:  # noqa: BLE001 - a broken config seam degrades to None
+        return None
+
+
+def resolve_max_wall_seconds(
+    config: Mapping[str, Any] | None,
+) -> float | None:
+    """Resolve the wall-clock fuse limit from the plugin config.
+
+    Contract:
+
+    - missing config or a missing ``max_wall_seconds`` key -> the default
+      ``DEFAULT_MAX_WALL_SECONDS`` (a fresh install is protected);
+    - explicit ``None`` -> ``None`` (fuse disabled);
+    - ``0`` or a negative value -> ``None`` (explicitly disabled);
+    - ``bool`` values are rejected (``bool`` is an ``int`` subclass) and
+      fall back to the default with a warning;
+    - non-numeric, non-finite values fall back to the default with a
+      warning, so a typo can never silently disable the fuse.
+    """
+    if config is None or "max_wall_seconds" not in config:
+        return DEFAULT_MAX_WALL_SECONDS
+
+    raw = config["max_wall_seconds"]
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        _log(
+            f"invalid max_wall_seconds {raw!r} (bool); "
+            f"using {DEFAULT_MAX_WALL_SECONDS:g}s"
+        )
+        return DEFAULT_MAX_WALL_SECONDS
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        _log(
+            f"invalid max_wall_seconds {raw!r}; "
+            f"using {DEFAULT_MAX_WALL_SECONDS:g}s"
+        )
+        return DEFAULT_MAX_WALL_SECONDS
+    if not math.isfinite(value):
+        _log(
+            f"non-finite max_wall_seconds {raw!r}; "
+            f"using {DEFAULT_MAX_WALL_SECONDS:g}s"
+        )
+        return DEFAULT_MAX_WALL_SECONDS
+    if value <= 0:
+        return None
+    return value
 
 
 def _clip_error(error: str) -> str:
@@ -116,12 +222,12 @@ def build_wake_message(job: ParallelJob) -> str:
 
     ``error``/``timeout``/``cancelled``: job_id, error, resume instruction
     (``call_subordinate`` with the worker context, ``reset:false``).
-    ``success``: collect instruction via ``parallel await/collect`` — WITHOUT
+    ``success``: collect instruction via ``parallel await/collect`` - WITHOUT
     any resume instruction (nothing is broken, the result sits uncollected).
     """
     state = str(job.state)
     if state == "success":
-        # content 1:1 from the D19-A errata (no tool_name — keep the message
+        # content 1:1 from the D19-A errata (no tool_name - keep the message
         # short; the tool is visible in the job record anyway)
         return (
             f"[parallel-watchdog] Job {job.id} finished successfully. "
@@ -141,6 +247,258 @@ def build_wake_message(job: ParallelJob) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# wall-clock fuse helpers (v0.4.0)
+# ---------------------------------------------------------------------------
+
+
+def _job_elapsed_seconds(job: Any, now: float) -> float | None:
+    """Elapsed wall-clock seconds for a job, or ``None`` when unknown.
+
+    A completed job or a stub without any timestamp returns ``None`` so the
+    fuse never kills a job it cannot measure.
+    """
+    if getattr(job, "completed_at", None) is not None:
+        return None
+    start = getattr(job, "started_at", None)
+    if start is None:
+        start = getattr(job, "created_at", None)
+    if start is None or isinstance(start, bool):
+        return None
+    try:
+        return max(0.0, now - float(start))
+    except (TypeError, ValueError):
+        return None
+
+
+def _lookup_workflow_wall_limit(
+    job_id: str, projects_root: Path | None = None
+) -> float | None:
+    """Best wall limit extension granted by an active workflow run.
+
+    Scans ``<projects root>/*/.workflows/runs/*/state.json`` for the given
+    job and returns ``wall_limit_seconds + grace`` for the largest active
+    entry, or ``None`` when no active run extends the job. Called only when
+    a job has ALREADY reached the base limit, so healthy ticks do no
+    filesystem I/O. Never raises; every unreadable/garbage state file is
+    skipped.
+    """
+    try:
+        raw_root = projects_root or os.environ.get("WF_PROJECTS_ROOT")
+        root = Path(raw_root) if raw_root else Path(DEFAULT_PROJECTS_ROOT)
+        if not root.is_dir():
+            return None
+
+        best: float | None = None
+        for state_file in root.glob(WORKFLOW_STATE_GLOB):
+            try:
+                if state_file.stat().st_size > MAX_WORKFLOW_STATE_BYTES:
+                    continue
+                data = json.loads(state_file.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001 - skip unreadable run state
+                continue
+            if not isinstance(data, Mapping):
+                continue
+            if data.get("state") in INACTIVE_WORKFLOW_STATES:
+                continue
+            jobs = data.get("jobs")
+            if not isinstance(jobs, Mapping):
+                continue
+            entry = jobs.get(job_id)
+            if not isinstance(entry, Mapping):
+                continue
+            if entry.get("finished_at") is not None:
+                continue
+            if entry.get("status") not in ACTIVE_JOB_STATUSES:
+                continue
+            wf_limit = entry.get("wall_limit_seconds")
+            if wf_limit is None or isinstance(wf_limit, bool):
+                continue
+            try:
+                value = float(wf_limit)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(value) or value <= 0:
+                continue
+            candidate = value + WORKFLOW_EXTENSION_GRACE_SECONDS
+            if best is None or candidate > best:
+                best = candidate
+        return best
+    except Exception:  # noqa: BLE001 - the fuse must never raise
+        return None
+
+
+def _resolve_limit_for_context(
+    config_get: Callable[[Any], Mapping[str, Any] | None] | None,
+    context: Any,
+) -> float | None:
+    """Resolve the fuse limit for one context; failures use the default."""
+    if config_get is None:
+        return DEFAULT_MAX_WALL_SECONDS
+    try:
+        config = config_get(context)
+    except Exception as exc:  # noqa: BLE001 - broken seam = safe default
+        _log(f"config lookup failed; using the default wall limit ({exc})")
+        return DEFAULT_MAX_WALL_SECONDS
+    try:
+        return resolve_max_wall_seconds(config)
+    except Exception as exc:  # noqa: BLE001 - broken config = safe default
+        _log(f"config resolution failed; using the default wall limit ({exc})")
+        return DEFAULT_MAX_WALL_SECONDS
+
+
+def _effective_wall_limit(
+    job: Any,
+    elapsed: float,
+    base_limit: float,
+    workflow_wall_limit_fn: Callable[[str], float | None] | None,
+) -> float:
+    """Effective limit for a job (base limit or a workflow extension)."""
+    if elapsed < base_limit or workflow_wall_limit_fn is None:
+        return base_limit
+    job_id = str(getattr(job, "id", "") or "")
+    try:
+        ext_limit = workflow_wall_limit_fn(job_id)
+    except Exception as exc:  # noqa: BLE001 - seam failure = base limit
+        _log(f"workflow wall limit lookup failed for {job_id}: {exc}")
+        return base_limit
+    if ext_limit is None or isinstance(ext_limit, bool):
+        return base_limit
+    try:
+        ext_value = float(ext_limit)
+    except (TypeError, ValueError):
+        return base_limit
+    if not math.isfinite(ext_value) or ext_value <= 0:
+        return base_limit
+    return max(base_limit, ext_value)
+
+
+def _kill_worker_process(job: Any, context_get: Callable[[str], Any]) -> None:
+    """Terminate the worker agent process (never reset the child context)."""
+    worker_id = getattr(job, "worker_context_id", None)
+    if not isinstance(worker_id, str) or not worker_id.strip():
+        return
+    try:
+        worker_ctx = context_get(worker_id.strip())
+    except Exception as exc:  # noqa: BLE001 - kill is best-effort
+        _log(f"worker lookup failed for {getattr(job, 'id', '?')}: {exc}")
+        return
+    if worker_ctx is None:
+        return
+    kill_process = getattr(worker_ctx, "kill_process", None)
+    if not callable(kill_process):
+        return
+    try:
+        kill_process()
+    except Exception as exc:  # noqa: BLE001 - kill is best-effort
+        _log(f"worker kill_process failed for {getattr(job, 'id', '?')}: {exc}")
+
+
+def _kill_deferred_task(job: Any) -> None:
+    """Kill the job's deferred task when it is still alive (best-effort)."""
+    deferred = getattr(job, "deferred_task", None)
+    if deferred is None:
+        return
+    is_alive = getattr(deferred, "is_alive", None)
+    if callable(is_alive):
+        try:
+            alive = bool(is_alive())
+        except Exception:  # noqa: BLE001 - unknown liveness = treat as alive
+            alive = True
+    else:
+        alive = True
+    kill = getattr(deferred, "kill", None)
+    if not alive or not callable(kill):
+        return
+    try:
+        kill()
+    except Exception as exc:  # noqa: BLE001 - kill is best-effort
+        _log(f"deferred kill failed for {getattr(job, 'id', '?')}: {exc}")
+
+
+def _restore_wall_timeout_state(job: Any) -> None:
+    """Restore the timeout state overwritten by a ``CancelledError`` handler.
+
+    Killing ``deferred_task`` makes the background coroutine write
+    ``state = "cancelled"`` / ``error = "Parallel job was cancelled."`` after
+    the fuse already stamped the job. Restoring here keeps the truthful
+    terminal state and the wall-timeout message for the wake path.
+    """
+    job.state = "timeout"
+    saved_error = getattr(job, WALL_TIMEOUT_ERROR_ATTR, None)
+    if saved_error:
+        job.error = saved_error
+
+
+def _apply_wall_fuse(
+    job: Any,
+    now: float | None,
+    base_limit: float | None,
+    workflow_wall_limit_fn: Callable[[str], float | None] | None,
+    context_get: Callable[[str], Any],
+) -> tuple[bool, float | None]:
+    """Terminate a job past its effective wall limit.
+
+    Returns ``(killed, elapsed)``; ``elapsed`` is filled for logging even
+    when the job was left untouched. A ``None`` clock means the clock seam
+    is broken for this tick: the fuse is skipped entirely and no job is
+    ever terminated on an unknown amount of elapsed time.
+    """
+    if now is None:
+        return False, None
+    if base_limit is None:
+        return False, None
+    if job.state in WAKE_STATES:
+        return False, None
+    if getattr(job, WALL_TIMEOUT_MARKER_ATTR, False):
+        return False, None
+    elapsed = _job_elapsed_seconds(job, now)
+    if elapsed is None or elapsed < base_limit:
+        return False, elapsed
+
+    effective_limit = _effective_wall_limit(
+        job, elapsed, base_limit, workflow_wall_limit_fn
+    )
+    if elapsed < effective_limit:
+        return False, elapsed
+
+    error_msg = (
+        "Parallel job exceeded max_wall_seconds "
+        f"({effective_limit:g}s; elapsed={elapsed:.1f}s)."
+    )
+    _kill_worker_process(job, context_get)
+    _kill_deferred_task(job)
+
+    setattr(job, WALL_TIMEOUT_MARKER_ATTR, True)
+    setattr(job, WALL_TIMEOUT_ERROR_ATTR, error_msg)
+    job.state = "timeout"
+    job.error = error_msg
+    if (
+        getattr(job, "started_at", None) is None
+        and getattr(job, "created_at", None) is not None
+    ):
+        job.started_at = job.created_at
+    job.completed_at = now
+
+    log_item = getattr(job, "log_item", None)
+    if log_item is not None:
+        update = getattr(log_item, "update", None)
+        if callable(update):
+            tool_name = getattr(job, "tool_name", "job")
+            try:
+                update(temp=False, heading=f"Parallel {tool_name} [timeout]")
+            except Exception as exc:  # noqa: BLE001 - UI log is best-effort
+                _log(f"log update failed for {getattr(job, 'id', '?')}: {exc}")
+
+    _log(f"job {getattr(job, 'id', '?')} {error_msg}")
+    return True, elapsed
+
+
+# ---------------------------------------------------------------------------
+# wake helpers
+# ---------------------------------------------------------------------------
+
+
 def _context_busy(target: Any) -> bool:
     """INV-Q1-2: conservative busy check for a parent context.
 
@@ -155,7 +513,7 @@ def _context_busy(target: Any) -> bool:
         try:
             if is_running():
                 return True
-        except Exception:  # noqa: BLE001 — fail-closed: probe error = busy
+        except Exception:  # noqa: BLE001 - fail-closed: probe error = busy
             return True
 
     task = getattr(target, "task", None)
@@ -164,7 +522,7 @@ def _context_busy(target: Any) -> bool:
         try:
             if is_alive():
                 return True
-        except Exception:  # noqa: BLE001 — fail-closed: probe error = busy
+        except Exception:  # noqa: BLE001 - fail-closed: probe error = busy
             return True
 
     return False
@@ -178,26 +536,58 @@ def _wake(context: Any, job: ParallelJob) -> None:
 
 
 async def tick(
-    *,
     contexts: Iterable[Any] | None = None,
     context_get: Callable[[str], Any] | None = None,
+    *,
+    config_get: Callable[[Any], Mapping[str, Any] | None] | None = None,
+    now_fn: Callable[[], float] | None = None,
+    workflow_wall_limit_fn: Callable[[str], float | None] | None = None,
 ) -> TickReport:
     """One watchdog tick (seams injectable for tests).
 
     Flow per context: ``context.data['_parallel_jobs']`` (missing/empty/
-    non-dict = quietly skip) -> a job in a terminal state (``WAKE_STATES``,
-    D19-A errata) without the marker -> (INV-Q1-1, fail-closed) resolve the
-    parent through ``context_get``; an invalid/missing/unresolvable parent
-    drops the wake with ``DROP_MARKER_ATTR`` instead of falling back to the
-    scanned (own) context -> (INV-Q1-2) a busy parent defers the wake to a
-    later tick -> ``communicate`` on the parent. The marker is set only
-    after a successful deliver; the ``MAX_WAKES_PER_TICK`` budget guards
-    against wake storms (TH-C-04) — the rest goes to the next tick.
+    non-dict = quietly skip) -> per job: restore a state overwritten by a
+    ``CancelledError`` handler -> wall-clock fuse for non-terminal jobs
+    (``max_wall_seconds``, extended by an active workflow run) -> a job in a
+    terminal state (``WAKE_STATES``) without the marker ->
+    (INV-Q1-1, fail-closed) resolve the parent through ``context_get``; an
+    invalid/missing/unresolvable parent drops the wake with
+    ``DROP_MARKER_ATTR`` instead of falling back to the scanned (own)
+    context -> (INV-Q1-2) a busy parent defers the wake to a later tick ->
+    ``communicate`` on the parent. The marker is set only after a successful
+    deliver; the ``MAX_WAKES_PER_TICK`` budget guards against wake storms
+    (TH-C-04) - the rest goes to the next tick.
     """
     if contexts is None:
         contexts = _default_contexts()
     if context_get is None:
         context_get = _default_context_get
+    if config_get is None:
+        config_get = _default_config_get
+    if now_fn is None:
+        now_fn = _default_now
+    if workflow_wall_limit_fn is None:
+        workflow_wall_limit_fn = _lookup_workflow_wall_limit
+
+    # A broken clock seam must never terminate jobs: raise, bool and
+    # non-finite values set ``now = None`` and disable the fuse for this
+    # tick only, while terminal wakes keep working in the same tick.
+    now: float | None
+    try:
+        candidate = now_fn()
+        if isinstance(candidate, bool):
+            _log(f"invalid clock value {candidate!r} (bool); wall fuse skipped")
+            now = None
+        else:
+            value = float(candidate)
+            if not math.isfinite(value):
+                _log(f"non-finite clock value {candidate!r}; wall fuse skipped")
+                now = None
+            else:
+                now = value
+    except Exception as exc:  # noqa: BLE001 - broken clock = skip the fuse
+        _log(f"clock seam failed; wall fuse skipped ({exc})")
+        now = None
 
     report = TickReport()
     budget = MAX_WAKES_PER_TICK
@@ -211,9 +601,27 @@ async def tick(
         if not isinstance(jobs, dict):
             continue
 
+        base_limit = _resolve_limit_for_context(config_get, context)
+
         for job in list(jobs.values()):
             if not isinstance(job, ParallelJob):
                 continue
+
+            # The background coroutine may overwrite our terminal state after
+            # the kill (CancelledError); restore the truthful state first.
+            if getattr(job, WALL_TIMEOUT_MARKER_ATTR, False):
+                _restore_wall_timeout_state(job)
+            else:
+                killed, _elapsed = _apply_wall_fuse(
+                    job,
+                    now,
+                    base_limit,
+                    workflow_wall_limit_fn,
+                    context_get,
+                )
+                if killed:
+                    report.timed_out += 1
+
             if job.state not in WAKE_STATES:
                 continue
             if getattr(job, WAKE_MARKER_ATTR, False) or getattr(
@@ -237,7 +645,7 @@ async def tick(
 
             try:
                 target = context_get(parent_id)
-            except Exception as exc:  # noqa: BLE001 — drop, never fall back
+            except Exception as exc:  # noqa: BLE001 - drop, never fall back
                 setattr(job, DROP_MARKER_ATTR, True)
                 report.dropped += 1
                 PrintStyle.warning(
@@ -282,18 +690,19 @@ async def tick(
 
 
 class Extension(extension.Extension):
-    """job_loop entry point (never raises — live-loop contract)."""
+    """job_loop entry point (never raises - live-loop contract)."""
 
     async def execute(self, **kwargs: Any) -> None:
         """One watchdog tick; every failure is logged, never raised."""
         del kwargs  # job_loop passes no arguments
         try:
             report = await tick()
-            if report.woken or report.errors:
+            if report.woken or report.errors or report.timed_out:
                 PrintStyle.debug(
                     f"parallel-watchdog: woken={report.woken} "
+                    f"timed_out={report.timed_out} "
                     f"already={report.already_reported} "
                     f"deferred={report.deferred} errors={report.errors}"
                 )
-        except Exception as exc:  # noqa: BLE001 — the live loop must survive
+        except Exception as exc:  # noqa: BLE001 - the live loop must survive
             PrintStyle.error(f"parallel-watchdog tick error: {exc}")
