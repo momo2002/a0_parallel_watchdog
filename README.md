@@ -32,6 +32,43 @@ a short message whenever a parallel job reaches a terminal state.
   from the registry by the framework before the next tick, so they do not
   produce a wake — intentional.
 
+## Wall-clock fuse (v0.4.0)
+
+A hung job can sit in `running` forever: the deferred task never finishes, so
+no terminal state ever arrives and the wake path never fires. The wall-clock
+fuse closes that gap.
+
+- `default_config.yaml` ships `max_wall_seconds: 3600` - a non-terminal job
+  whose elapsed time (`started_at`, falling back to `created_at`, against the
+  tick clock) reaches the limit is terminated and reported.
+- Terminating a job calls `kill_process()` on the worker context (when the
+  `worker_context_id` resolves) and `kill()` on `deferred_task` (when it is
+  still alive). It **never** calls `reset()`, `AgentContext.remove()` or
+  `remove_chat()` - the child context's `chat.json` and working tree survive
+  for inspection and resume.
+- The job is stamped as `timeout` with an error naming the limit and the
+  elapsed time (`Parallel job exceeded max_wall_seconds (<limit>s;
+  elapsed=<n>s).`), its UI log item is finalised with a `[timeout]` heading,
+  and the parent is woken in the *same* tick through the normal wake path.
+- A job that is already terminal is never touched by the fuse; a job without
+  usable timestamps is never killed.
+- Disabling: `max_wall_seconds: 0`, a negative value or `null` turns the fuse
+  off. Invalid values (`true`, `"bad"`, NaN, infinity) fall back to the
+  default with a logged warning, so a typo cannot silently disable it.
+- Workflow extension: an *active* run under
+  `<projects root>/*/.workflows/runs/*/state.json` that still has a pending
+  entry for the job may carry `wall_limit_seconds`; the effective limit then
+  becomes `max(base limit, wall_limit_seconds + 300 s grace)`. Runs in the
+  `CLOSED`/`ABORTED` state, finished job entries and job statuses other than
+  `running`/`queued`/`pending` do not extend anything. The projects root
+  defaults to `/a0/usr/projects` and can be overridden with `WF_PROJECTS_ROOT`.
+  This lookup runs only after the base limit was reached, so healthy ticks do
+  no filesystem I/O.
+- Cancelled-error race: killing the deferred task makes the background
+  coroutine overwrite `state` with `cancelled` and a generic error. The next
+  tick restores the truthful `timeout` state and the wall-timeout message
+  (the markers are stamped on the job), so the parent sees the real reason.
+
 ## System prompt extension (v0.2.0)
 
 A second extension, on the `system_prompt` hook point, appends a short
@@ -40,21 +77,21 @@ running this plugin, so agents stop manually waiting/polling for async
 subordinate jobs:
 
 - after a `wait: false` dispatch, do NOT run manual await/poll cycles or
-  busy-wait — the watchdog wakes the agent at terminal state;
+  busy-wait - the watchdog wakes the agent at terminal state;
 - collect results on the wake / `[EXTRAS]` notice (a single spaced-out extra
   poll is allowed if genuinely needed);
-- never delete a subordinate's working tree after a crash — inspect
+- never delete a subordinate's working tree after a crash - inspect
   `git log` / `find` first.
 
 The section text lives in the editable file `prompts/agent.system.watchdog.md`
 (loaded via `agent.read_prompt`, the standard plugin-local prompt resolution);
-an inline fallback constant covers a missing or unreadable file —
+an inline fallback constant covers a missing or unreadable file -
 `Extension.execute` never raises.
 
 Since v0.3.2 the same prompt file also carries a "Long-running terminal
 commands" section: operations expected to run longer than ~1 minute go through
 `parallel` job mode (`wait: false`) with a heartbeat, an explicit
-`[POLL-RESULT]` end marker, and artifacts written to files — timeouts only
+`[POLL-RESULT]` end marker, and artifacts written to files - timeouts only
 segment output reading, they do not kill the job, and the watchdog wakes the
 agent on completion.
 
@@ -66,7 +103,7 @@ Clone or copy this directory into your Agent Zero plugins folder:
 usr/plugins/a0_parallel_watchdog/
 ```
 
-then restart the WebUI — `job_loop` extensions load at process start. No settings,
+then restart the WebUI - `job_loop` extensions load at process start. No settings,
 no configuration.
 
 ## Files

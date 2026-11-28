@@ -1078,7 +1078,7 @@ async def test_tc_pw_19_workflow_wall_limit_override(tmp_path, monkeypatch):
 
     # 4200 s: past the 3600 s base but inside 5400 + 300 -> extended, no kill.
     deferred = DeferredStub(alive=True)
-    job = make_wall_job(job_id=job_id, deferred_task=deferred)
+    job = make_wall_job(job_id=job_id, started_at=0.0, deferred_task=deferred)
     parent = context_with({"j1": job})
     lookup = {"parent1": parent}.get
 
@@ -1094,7 +1094,7 @@ async def test_tc_pw_19_workflow_wall_limit_override(tmp_path, monkeypatch):
     assert report.timed_out == 0
     assert report.woken == 0
 
-    # 5700 s: exactly at 5400 + 300 -> the fuse fires.
+    # 5700 s elapsed: exactly at 5400 + 300 -> the fuse fires.
     report2 = await WATCHDOG.tick(
         contexts=[parent],
         context_get=lookup,
@@ -1109,7 +1109,9 @@ async def test_tc_pw_19_workflow_wall_limit_override(tmp_path, monkeypatch):
 
     # A CLOSED run does not extend the limit.
     _write_workflow_state(tmp_path, "run-active", "CLOSED", job_id, 5400)
-    closed_job = make_wall_job(job_id=job_id, deferred_task=DeferredStub())
+    closed_job = make_wall_job(
+        job_id=job_id, started_at=0.0, deferred_task=DeferredStub()
+    )
     closed_parent = context_with({"j1": closed_job})
     report3 = await WATCHDOG.tick(
         contexts=[closed_parent],
@@ -1122,7 +1124,9 @@ async def test_tc_pw_19_workflow_wall_limit_override(tmp_path, monkeypatch):
 
     # An ABORTED run does not extend the limit either.
     _write_workflow_state(tmp_path, "run-active", "ABORTED", job_id, 5400)
-    aborted_job = make_wall_job(job_id=job_id, deferred_task=DeferredStub())
+    aborted_job = make_wall_job(
+        job_id=job_id, started_at=0.0, deferred_task=DeferredStub()
+    )
     aborted_parent = context_with({"j1": aborted_job})
     report4 = await WATCHDOG.tick(
         contexts=[aborted_parent],
@@ -1137,7 +1141,9 @@ async def test_tc_pw_19_workflow_wall_limit_override(tmp_path, monkeypatch):
     _write_workflow_state(
         tmp_path, "run-active", "RUNNING", job_id, 5400, finished_at=4100.0
     )
-    finished_job = make_wall_job(job_id=job_id, deferred_task=DeferredStub())
+    finished_job = make_wall_job(
+        job_id=job_id, started_at=0.0, deferred_task=DeferredStub()
+    )
     finished_parent = context_with({"j1": finished_job})
     report5 = await WATCHDOG.tick(
         contexts=[finished_parent],

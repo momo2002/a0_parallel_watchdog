@@ -1,7 +1,7 @@
 name: a0_parallel_watchdog
 title: Parallel Watchdog
-description: Wake idle parent agents when parallel jobs reach a terminal state (success, error, timeout, cancelled) and inject a watchdog-first async-dispatch rule into the agent system prompt — job_loop tick + system_prompt extensions via the plugin prompt. The prompt also directs long-running terminal commands through `parallel` job mode instead of busy-waiting on `runtime:output`.
-version: 0.3.3
+description: Wake idle parent agents when parallel jobs reach a terminal state (success, error, timeout, cancelled) and inject a watchdog-first async-dispatch rule into the agent system prompt - job_loop tick + system_prompt extensions via the plugin prompt. The prompt also directs long-running terminal commands through `parallel` job mode instead of busy-waiting on `runtime:output`. A hard wall-clock fuse (`max_wall_seconds`, default 3600 s, configurable via `default_config.yaml`) terminates a hung parallel job, stamps it as `timeout` and wakes the parent; an active `.workflows` run can extend the limit for its own job (`wall_limit_seconds` plus a grace window) and child forensics are preserved.
+version: 0.4.0
 settings_sections: []
 per_project_config: false
 per_agent_config: false

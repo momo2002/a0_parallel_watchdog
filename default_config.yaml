@@ -1,0 +1,4 @@
+# Hard wall-clock fuse for non-terminal parallel jobs.
+# A non-terminal job that reaches this elapsed time is terminated and
+# reported to its parent as a timeout. Set to null (or 0) to disable.
+max_wall_seconds: 3600
