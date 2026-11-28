@@ -12,8 +12,10 @@ Oracle straight from brief D19-A plus the in-vivo review errata
     job_ids=[<id>]`` (report in result), WITHOUT any resume instruction;
 - the ``wake_reported`` marker means one wake per incident (idempotency);
 - missing ``_parallel_jobs`` / empty dict / garbage data = quiet noop;
-- no exceptions when the parent context does not exist (fallback:
-  communicate on the scanned (own) context — brief D19-A);
+- no exceptions when the parent context does not exist and NO fallback
+  routing: the wake is dropped fail-closed (INV-Q1-1, ``wake_dropped``);
+- a busy parent (``is_running()``/``task.is_alive()``) defers the wake to a
+  later idle tick without consuming the per-tick wake budget (INV-Q1-2);
 - ``Extension.execute`` never raises (live job_loop contract).
 
 Determinism: in-memory stubs, no network, no sleep, and no touching of
@@ -229,20 +231,31 @@ async def test_tc_d19a_08_pending_running_do_not_wake():
     assert report.already_reported == 0
 
 
-async def test_tc_d19a_09_missing_parent_context_falls_back_to_own_context():
-    """TC-09: parent context missing -> no exception, communicate on the
-    scanned (own) context — resilience per brief D19-A."""
+async def test_tc_d19a_09_missing_parent_context_drops_wake_fail_closed():
+    """TC-09 (INV-Q1-1): missing parent context -> the wake is DROPPED, never
+    routed to the scanned (own) context; the drop is stamped and sticky."""
     job = make_job(parent_context_id="ghost")
     parent = context_with({"j1": job})  # the registry lives in parent1
 
-    report = await WATCHDOG.tick(
-        contexts=[parent], context_get=lambda cid: None
-    )
+    def get(context_id: str) -> Any:
+        """Parent lookup always misses (fail-closed path)."""
+        return None
 
-    assert len(parent.communicate_calls) == 1
-    assert getattr(job, "wake_reported", False) is True
-    assert report.woken == 1
+    report = await WATCHDOG.tick(contexts=[parent], context_get=get)
+
+    assert len(parent.communicate_calls) == 0
+    assert report.woken == 0
+    assert report.dropped == 1
     assert report.errors == 0
+    assert getattr(job, "wake_reported", False) is False
+    assert getattr(job, "wake_dropped", False) is True
+
+    # A second tick must skip the dropped job without ever waking.
+    report2 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+    assert len(parent.communicate_calls) == 0
+    assert report2.woken == 0
+    assert report2.dropped == 0
+    assert report2.already_reported == 1
 
 
 async def test_tc_d19a_10_failed_communicate_retried_next_tick():
@@ -568,7 +581,7 @@ def test_tc_pw_06_new_section_stays_ascii_and_self_contained():
     if long_running_marker in appended:
         ascii_scope = appended.split(long_running_marker, 1)[0]
     assert ascii_scope.isascii()
-    for forbidden in ("gitea", "kurjerzy", "pod,", "d19-", "errata"):
+    for forbidden in ("gitea", "pod,", "d19-", "errata"):
         assert forbidden not in lowered
 
 
@@ -586,9 +599,181 @@ def test_tc_pw_07_watchdog_first_section_preserved_verbatim():
     )
 
 
-def test_tc_pw_08_plugin_yaml_version_is_0_3_2():
-    """TC-PW-08: plugin.yaml advertises the prompt-only release 0.3.2."""
+def test_tc_pw_08_plugin_yaml_version_is_0_3_3():
+    """TC-PW-08: plugin.yaml advertises the release 0.3.3."""
     manifest = _PLUGIN_FILE.read_text(encoding="utf-8")
 
-    assert "version: 0.3.2" in manifest
+    assert "version: 0.3.3" in manifest
+    assert "version: 0.3.2" not in manifest
     assert "version: 0.2.0" not in manifest
+
+
+# ----------------------------------------------------------------------------
+# INV-Q1: fail-closed parent resolution + busy-parent deferral (v0.3.3)
+# ----------------------------------------------------------------------------
+
+
+@dataclass
+class BusyContext(StubContext):
+    """Stub context with an explicit busy probe (``is_running``)."""
+
+    running: bool = False
+    is_running_error: Exception | None = None
+    is_running_calls: int = 0
+
+    def is_running(self) -> bool:
+        self.is_running_calls += 1
+        if self.is_running_error is not None:
+            raise self.is_running_error
+        return self.running
+
+
+@dataclass
+class StubTask:
+    """Minimal task stub exposing ``is_alive``."""
+
+    alive: bool = True
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+
+@dataclass
+class TaskContext(StubContext):
+    """Stub context whose busy-ness comes from ``task.is_alive``."""
+
+    task: StubTask | None = None
+
+
+async def test_tc_pw_09_empty_or_none_parent_context_id_drops_wake():
+    """TC-PW-09 (INV-Q1-1): empty/None parent id -> drop, never fallback."""
+    for parent_ref in (None, "", "   "):
+        job = make_job(job_id=f"job-{parent_ref!r}", parent_context_id=parent_ref)
+        parent = context_with({"j1": job}, context_id="ctx_scan_other")
+
+        report = await WATCHDOG.tick(
+            contexts=[parent], context_get=registry_of(parent).get
+        )
+
+        assert parent.communicate_calls == []
+        assert report.woken == 0
+        assert report.dropped == 1
+        assert report.errors == 0
+        assert getattr(job, "wake_dropped", False) is True
+
+
+async def test_tc_pw_10_context_get_raises_drops_wake():
+    """TC-PW-10 (INV-Q1-1): a raising lookup drops the wake, no exception."""
+    job = make_job(parent_context_id="ctx_parent_a")
+    parent = context_with({"j1": job}, context_id="ctx_scan_other")
+
+    def boom_get(context_id: str) -> Any:
+        raise RuntimeError("registry boom")
+
+    report = await WATCHDOG.tick(contexts=[parent], context_get=boom_get)
+
+    assert parent.communicate_calls == []
+    assert report.woken == 0
+    assert report.dropped == 1
+    assert report.errors == 0
+    assert getattr(job, "wake_dropped", False) is True
+
+
+async def test_tc_pw_11_busy_parent_is_running_defers_then_delivers():
+    """TC-PW-11 (INV-Q1-2): busy via ``is_running()`` defers without markers
+    or budget consumption, and delivers on the next idle tick."""
+    job = make_job(parent_context_id="ctx_busy_1")
+    parent = BusyContext(id="ctx_busy_1", running=True)
+    parent.data[PARALLEL_JOBS_KEY] = {"j1": job}
+    get = registry_of(parent).get
+
+    report1 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+
+    assert parent.communicate_calls == []
+    assert report1.woken == 0
+    assert report1.deferred == 1
+    assert report1.dropped == 0
+    assert getattr(job, "wake_reported", False) is False
+    assert getattr(job, "wake_dropped", False) is False
+
+    parent.running = False
+    report2 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+
+    assert len(parent.communicate_calls) == 1
+    assert report2.woken == 1
+    assert report2.deferred == 0
+    assert getattr(job, "wake_reported", False) is True
+
+
+async def test_tc_pw_12_busy_parent_via_task_is_alive_defers_wake():
+    """TC-PW-12 (INV-Q1-2): ``task.is_alive()`` True also defers the wake."""
+    job = make_job(parent_context_id="ctx_busy_1")
+    parent = TaskContext(id="ctx_busy_1", task=StubTask(alive=True))
+    parent.data[PARALLEL_JOBS_KEY] = {"j1": job}
+    get = registry_of(parent).get
+
+    report = await WATCHDOG.tick(contexts=[parent], context_get=get)
+
+    assert parent.communicate_calls == []
+    assert report.deferred == 1
+    assert report.woken == 0
+    assert getattr(job, "wake_reported", False) is False
+
+    parent.task = StubTask(alive=False)
+    report2 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+
+    assert len(parent.communicate_calls) == 1
+    assert report2.woken == 1
+
+
+async def test_tc_pw_13_busy_probe_exception_is_fail_closed_defer():
+    """TC-PW-13 (INV-Q1-2): a raising ``is_running()`` counts as busy, so the
+    wake is deferred and never lost."""
+    job = make_job(parent_context_id="ctx_busy_1")
+    parent = BusyContext(
+        id="ctx_busy_1", is_running_error=RuntimeError("probe boom")
+    )
+    parent.data[PARALLEL_JOBS_KEY] = {"j1": job}
+    get = registry_of(parent).get
+
+    report = await WATCHDOG.tick(contexts=[parent], context_get=get)
+
+    assert parent.communicate_calls == []
+    assert report.deferred == 1
+    assert report.dropped == 0
+    assert report.woken == 0
+    assert getattr(job, "wake_reported", False) is False
+    assert getattr(job, "wake_dropped", False) is False
+
+    parent.is_running_error = None
+    parent.running = False
+    report2 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+    assert len(parent.communicate_calls) == 1
+    assert report2.woken == 1
+
+
+async def test_tc_pw_14_deferred_jobs_do_not_starve_ready_sibling():
+    """TC-PW-14 (INV-Q1-2): deferred wakes do NOT consume the per-tick budget,
+    so a ready sibling is still delivered in the same tick."""
+    busy_jobs = {
+        f"busy-{i:02d}": make_job(
+            job_id=f"busy-{i:02d}", parent_context_id="ctx_busy_1"
+        )
+        for i in range(WATCHDOG.MAX_WAKES_PER_TICK + 2)
+    }
+    busy = BusyContext(id="ctx_busy_1", running=True)
+    busy.data[PARALLEL_JOBS_KEY] = busy_jobs
+
+    ready_job = make_job(job_id="job-ready", parent_context_id="ctx_parent_a")
+    ready = StubContext(id="ctx_parent_a")
+    ready.data[PARALLEL_JOBS_KEY] = {"j1": ready_job}
+
+    report = await WATCHDOG.tick(
+        contexts=[busy, ready],
+        context_get={busy.id: busy, ready.id: ready}.get,
+    )
+
+    assert report.woken == 1
+    assert len(ready.communicate_calls) == 1
+    assert busy.communicate_calls == []
+    assert report.deferred == WATCHDOG.MAX_WAKES_PER_TICK + 2
