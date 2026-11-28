@@ -432,7 +432,7 @@ def _restore_wall_timeout_state(job: Any) -> None:
 
 def _apply_wall_fuse(
     job: Any,
-    now: float,
+    now: float | None,
     base_limit: float | None,
     workflow_wall_limit_fn: Callable[[str], float | None] | None,
     context_get: Callable[[str], Any],
@@ -440,8 +440,12 @@ def _apply_wall_fuse(
     """Terminate a job past its effective wall limit.
 
     Returns ``(killed, elapsed)``; ``elapsed`` is filled for logging even
-    when the job was left untouched.
+    when the job was left untouched. A ``None`` clock means the clock seam
+    is broken for this tick: the fuse is skipped entirely and no job is
+    ever terminated on an unknown amount of elapsed time.
     """
+    if now is None:
+        return False, None
     if base_limit is None:
         return False, None
     if job.state in WAKE_STATES:
@@ -558,17 +562,32 @@ async def tick(
         contexts = _default_contexts()
     if context_get is None:
         context_get = _default_context_get
+    if config_get is None:
+        config_get = _default_config_get
     if now_fn is None:
         now_fn = _default_now
     if workflow_wall_limit_fn is None:
         workflow_wall_limit_fn = _lookup_workflow_wall_limit
 
+    # A broken clock seam must never terminate jobs: raise, bool and
+    # non-finite values set ``now = None`` and disable the fuse for this
+    # tick only, while terminal wakes keep working in the same tick.
+    now: float | None
     try:
-        now = float(now_fn())
+        candidate = now_fn()
+        if isinstance(candidate, bool):
+            _log(f"invalid clock value {candidate!r} (bool); wall fuse skipped")
+            now = None
+        else:
+            value = float(candidate)
+            if not math.isfinite(value):
+                _log(f"non-finite clock value {candidate!r}; wall fuse skipped")
+                now = None
+            else:
+                now = value
     except Exception as exc:  # noqa: BLE001 - broken clock = skip the fuse
         _log(f"clock seam failed; wall fuse skipped ({exc})")
-        now = 0.0
-        workflow_wall_limit_fn = None
+        now = None
 
     report = TickReport()
     budget = MAX_WAKES_PER_TICK
