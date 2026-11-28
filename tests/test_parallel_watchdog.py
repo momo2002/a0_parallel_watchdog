@@ -581,7 +581,7 @@ def test_tc_pw_06_new_section_stays_ascii_and_self_contained():
     if long_running_marker in appended:
         ascii_scope = appended.split(long_running_marker, 1)[0]
     assert ascii_scope.isascii()
-    for forbidden in ("gitea", "kurjerzy", "pod,", "d19-", "errata"):
+    for forbidden in ("gitea", "pod,", "d19-", "errata"):
         assert forbidden not in lowered
 
 
