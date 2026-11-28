@@ -42,7 +42,12 @@ from helpers.print_style import PrintStyle
 # an idle parent (after a wait:false dispatch) would never collect even a
 # success result until a human writes.
 WAKE_STATES = set(TERMINAL_STATES)
-MARKER_ATTR = "wake_reported"
+WAKE_MARKER_ATTR = "wake_reported"
+MARKER_ATTR = WAKE_MARKER_ATTR
+# INV-Q1-1: fallback wake routing is forbidden. A wake whose parent context
+# cannot be resolved is dropped permanently and stamped with this marker so a
+# later tick cannot resend it to a wrong (fallback) context.
+DROP_MARKER_ATTR = "wake_dropped"
 MAX_WAKES_PER_TICK = 8
 MAX_ERROR_CHARS = 1000
 
@@ -62,7 +67,26 @@ class TickReport:
     woken: int = 0
     already_reported: int = 0
     deferred: int = 0
+    dropped: int = 0
     errors: int = 0
+
+    @property
+    def checked(self) -> int:
+        """Alias of ``scanned_contexts`` (report naming parity)."""
+        return self.scanned_contexts
+
+    @checked.setter
+    def checked(self, value: int) -> None:
+        self.scanned_contexts = value
+
+    @property
+    def skipped_reported(self) -> int:
+        """Alias of ``already_reported`` (jobs skipped by a wake marker)."""
+        return self.already_reported
+
+    @skipped_reported.setter
+    def skipped_reported(self, value: int) -> None:
+        self.already_reported = value
 
 
 def _default_contexts() -> list[Any]:
@@ -117,6 +141,35 @@ def build_wake_message(job: ParallelJob) -> str:
     return "\n".join(lines)
 
 
+def _context_busy(target: Any) -> bool:
+    """INV-Q1-2: conservative busy check for a parent context.
+
+    A busy context is mid-turn: delivering a wake now would interleave with
+    the live loop, so the wake is deferred to a later idle tick instead of
+    being stamped as reported. Any probe that raises is treated as busy
+    (fail-closed) so a broken probe can never lose the wake.
+    Plain stubs without ``is_running``/``task`` are considered idle.
+    """
+    is_running = getattr(target, "is_running", None)
+    if callable(is_running):
+        try:
+            if is_running():
+                return True
+        except Exception:  # noqa: BLE001 — fail-closed: probe error = busy
+            return True
+
+    task = getattr(target, "task", None)
+    is_alive = getattr(task, "is_alive", None)
+    if callable(is_alive):
+        try:
+            if is_alive():
+                return True
+        except Exception:  # noqa: BLE001 — fail-closed: probe error = busy
+            return True
+
+    return False
+
+
 def _wake(context: Any, job: ParallelJob) -> None:
     """Send the wake message to the context (UserMessage like the API)."""
     from agent import UserMessage
@@ -133,9 +186,11 @@ async def tick(
 
     Flow per context: ``context.data['_parallel_jobs']`` (missing/empty/
     non-dict = quietly skip) -> a job in a terminal state (``WAKE_STATES``,
-    D19-A errata) without the marker
-    -> ``communicate`` on the parent context; when the parent does not exist,
-    on the scanned (own) context per brief D19-A. The marker is set only
+    D19-A errata) without the marker -> (INV-Q1-1, fail-closed) resolve the
+    parent through ``context_get``; an invalid/missing/unresolvable parent
+    drops the wake with ``DROP_MARKER_ATTR`` instead of falling back to the
+    scanned (own) context -> (INV-Q1-2) a busy parent defers the wake to a
+    later tick -> ``communicate`` on the parent. The marker is set only
     after a successful deliver; the ``MAX_WAKES_PER_TICK`` budget guards
     against wake storms (TH-C-04) — the rest goes to the next tick.
     """
@@ -161,20 +216,54 @@ async def tick(
                 continue
             if job.state not in WAKE_STATES:
                 continue
-            if getattr(job, MARKER_ATTR, False):
+            if getattr(job, WAKE_MARKER_ATTR, False) or getattr(
+                job, DROP_MARKER_ATTR, False
+            ):
                 report.already_reported += 1
                 continue
-            if budget <= 0:
+
+            # INV-Q1-1 (fail-closed): never route a wake to a fallback
+            # context. An unresolvable parent means the wake is dropped.
+            parent_id = getattr(job, "parent_context_id", None)
+            if not isinstance(parent_id, str) or not parent_id.strip():
+                setattr(job, DROP_MARKER_ATTR, True)
+                report.dropped += 1
+                PrintStyle.warning(
+                    f"parallel-watchdog: dropping wake for {job.id}: "
+                    f"invalid parent_context_id ({parent_id!r})"
+                )
+                continue
+            parent_id = parent_id.strip()
+
+            try:
+                target = context_get(parent_id)
+            except Exception as exc:  # noqa: BLE001 — drop, never fall back
+                setattr(job, DROP_MARKER_ATTR, True)
+                report.dropped += 1
+                PrintStyle.warning(
+                    f"parallel-watchdog: dropping wake for {job.id}: "
+                    f"parent lookup failed ({exc})"
+                )
+                continue
+            if target is None:
+                setattr(job, DROP_MARKER_ATTR, True)
+                report.dropped += 1
+                PrintStyle.warning(
+                    f"parallel-watchdog: dropping wake for {job.id}: "
+                    f"parent context {parent_id!r} not found"
+                )
+                continue
+
+            # INV-Q1-2: a busy parent defers the wake without consuming the
+            # per-tick budget and without stamping any marker, so the wake
+            # is retried cleanly on the next idle tick.
+            if _context_busy(target):
                 report.deferred += 1
                 continue
 
-            try:
-                target = context_get(str(job.parent_context_id))
-            except Exception:
-                report.errors += 1
+            if budget <= 0:
+                report.deferred += 1
                 continue
-            if target is None:
-                target = context
 
             try:
                 _wake(target, job)

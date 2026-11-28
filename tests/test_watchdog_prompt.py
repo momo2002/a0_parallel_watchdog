@@ -41,4 +41,4 @@ def test_watchdog_prompt_contains_long_running_commands_section() -> None:
 
 def test_plugin_yaml_version_bumped() -> None:
     meta = yaml.safe_load((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
-    assert meta["version"] == "0.3.2"
+    assert meta["version"] == "0.3.3"
