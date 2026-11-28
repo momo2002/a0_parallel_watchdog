@@ -40,6 +40,11 @@ from helpers.parallel_tools import PARALLEL_JOBS_KEY, JobState, ParallelJob
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _WATCHDOG_PATH = _REPO_ROOT / "extensions" / "python" / "job_loop" / "watchdog.py"
 
+# UI view/script suffixes forbidden inside a plugin ``webui`` directory.
+# A locally generated ``webui/thumbnail.jpg`` (Plugin Hub) is an image, not
+# a view, so it is tolerated; any real UI file must fail the gate.
+UI_FILE_SUFFIXES = {".html", ".js", ".mjs", ".css"}
+
 _SPEC = importlib.util.spec_from_file_location(
     "parallel_watchdog_ext", _WATCHDOG_PATH
 )
@@ -601,11 +606,12 @@ def test_tc_pw_07_watchdog_first_section_preserved_verbatim():
     )
 
 
-def test_tc_pw_08_plugin_yaml_version_is_0_4_0():
-    """TC-PW-08: plugin.yaml advertises the release 0.4.0."""
+def test_tc_pw_08_plugin_yaml_version_is_0_4_1():
+    """TC-PW-08: plugin.yaml advertises the release 0.4.1."""
     manifest = _PLUGIN_FILE.read_text(encoding="utf-8")
 
-    assert "version: 0.4.0" in manifest
+    assert "version: 0.4.1" in manifest
+    assert "version: 0.4.0" not in manifest
     assert "version: 0.3.3" not in manifest
     assert "version: 0.3.2" not in manifest
     assert "version: 0.2.0" not in manifest
@@ -1226,11 +1232,49 @@ async def test_tc_pw_20b_failing_workflow_lookup_never_raise():
     assert report.timed_out == 1
 
 
+
+def _webui_ui_offenders(root: Path) -> list[str]:
+    """UI view/script files inside a plugin ``webui`` directory.
+
+    The plugin must not ship views (``*.html``) or scripts and styles
+    (``*.js``, ``*.mjs``, ``*.css``). Images are tolerated because Plugin
+    Hub writes a local untracked ``webui/thumbnail.jpg`` into an installed
+    plugin directory, which must not break the test run there.
+    """
+    webui_dir = root / "webui"
+    if not webui_dir.exists():
+        return []
+    return sorted(
+        str(path.relative_to(root))
+        for path in webui_dir.rglob("*")
+        if path.is_file() and path.suffix.lower() in UI_FILE_SUFFIXES
+    )
+
+
+def test_tc_pw_21b_webui_guard_allows_local_thumbnail_only(tmp_path: Path):
+    """TC-PW-21b: guard intent - a locally generated ``webui/thumbnail.jpg``
+    stays allowed, while a real view or script file fails the gate."""
+    webui = tmp_path / "webui"
+    webui.mkdir()
+    (webui / "thumbnail.jpg").write_bytes(b"\xff\xd8\xff")
+    (webui / "icon.png").write_bytes(b"\x89PNG")
+    assert _webui_ui_offenders(tmp_path) == []
+
+    for name in ("config.html", "main.html", "app.js", "view.mjs", "style.css"):
+        (webui / name).write_text("x", encoding="utf-8")
+        offenders = _webui_ui_offenders(tmp_path)
+        assert offenders == [f"webui/{name}"], (name, offenders)
+        (webui / name).unlink()
+
+    assert _webui_ui_offenders(tmp_path / "missing") == []
+
+
 def test_tc_pw_21_static_guards_for_extension_loading_and_config():
     """TC-PW-21: no module under ``extensions/`` uses PEP 563 postponed
     annotations (import statements are checked via AST — a prose mention in
     a docstring is fine), ``default_config.yaml`` ships the 3600 s default,
-    and the plugin has no ``webui`` directory."""
+    and the plugin ships no UI view or script files under ``webui``
+    (a locally generated ``webui/thumbnail.jpg`` is tolerated)."""
     extensions_dir = _REPO_ROOT / "extensions"
     offenders: list[str] = []
     for path in extensions_dir.rglob("*.py"):
@@ -1247,5 +1291,8 @@ def test_tc_pw_21_static_guards_for_extension_loading_and_config():
     )
     assert "max_wall_seconds: 3600" in default_config
 
-    assert not (_REPO_ROOT / "webui").exists()
+    ui_offenders = _webui_ui_offenders(_REPO_ROOT)
+    assert ui_offenders == [], (
+        f"plugin must not ship UI view/script files: {ui_offenders}"
+    )
 
