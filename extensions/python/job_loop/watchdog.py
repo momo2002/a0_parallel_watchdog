@@ -24,6 +24,15 @@ for its own job (``wall_limit_seconds`` plus a grace window). Child forensics
 survive: the fuse never resets the worker context, never removes the child
 context and never deletes its chat or working tree.
 
+v0.4.2 (issue #56) persists the fingerprint of every terminal incident
+(``state`` + ``completed_at``) per context in
+``context.data["_parallel_watchdog_consumed"]``. The transient
+``wake_reported`` job attribute is lost whenever a job object is rehydrated
+(context data reload, process restart), which re-woke the parent for the same
+finished job on every sweep while it never collected. A consumed fingerprint
+suppresses that repeat wake even without the marker, and entries whose job id
+vanished from ``_parallel_jobs`` are pruned so the store stays bounded.
+
 HARD CONTRACT (the _roman_transport pattern): ``Extension.execute`` runs in
 the LIVE agent process - it must NEVER raise; every tick failure is logged
 and comes back on the next tick.
@@ -38,6 +47,7 @@ Python 3.12 annotation syntax is used throughout.
 import json
 import math
 import os
+import re
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -62,6 +72,11 @@ MARKER_ATTR = WAKE_MARKER_ATTR
 # cannot be resolved is dropped permanently and stamped with this marker so a
 # later tick cannot resend it to a wrong (fallback) context.
 DROP_MARKER_ATTR = "wake_dropped"
+# Issue #56: per-context persistence of consumed terminal incidents. The
+# transient job attribute is unreliable (job objects are rehydrated from
+# context data), so an already-woken incident is remembered by fingerprint
+# ``{job_id: {"state": ..., "completed_at": ...}}`` in the context data.
+CONSUMED_KEY = "_parallel_watchdog_consumed"
 MAX_WAKES_PER_TICK = 8
 MAX_ERROR_CHARS = 1000
 
@@ -217,6 +232,72 @@ def _clip_error(error: str) -> str:
     return error[:MAX_ERROR_CHARS] + f" ...[truncated {cut} chars]"
 
 
+# Issue #56 (second half): a dispatch can fail WITHOUT raising an unhandled
+# exception into the job runner. ``_tool_access`` refusals, uninitialized tool
+# resolutions, ``RepairableException`` and malformed-dispatch envelopes come
+# back as ``job.result`` while ``job.state`` is still ``"success"`` - a blind
+# ``state == "success"`` check then tells the parent to "collect" a result that
+# is really an error. These patterns are anchored on the tool-dispatch wording
+# (tool name in quotes) or on a leading fatal prefix, so a normal report that
+# merely mentions the word "error" in prose never matches.
+_SOFT_BLOCKED_TOOL_RE = re.compile(
+    r"\bTool\s+[\x22\x27][^\x22\x27]*[\x22\x27]\s+is\s+blocked",
+    re.IGNORECASE,
+)
+_SOFT_TOOL_NOT_FOUND_RE = re.compile(
+    r"\bTool\s+[\x22\x27][^\x22\x27]*[\x22\x27]\s+not\s+found",
+    re.IGNORECASE,
+)
+_SOFT_PHRASES = (
+    "is blocked for agent profile",
+    "blocked by _tool_access",
+    "not found or could not be initialized",
+)
+_SOFT_PREFIXES = (
+    "error:",
+    "repairableexception:",
+    "critical error:",
+    "[system: error",
+)
+MAX_SOFT_SNIPPET_CHARS = 240
+
+
+def _soft_dispatch_error(job: ParallelJob) -> str | None:
+    """Return the soft-failure snippet of a ``success`` job, else ``None``.
+
+    Only job ``result`` text is inspected - never ``job.error`` (a normal
+    ``error``/``timeout``/``cancelled`` job is already reported as an error by
+    ``build_wake_message``). The match is deliberately narrow (dispatch
+    wording or a leading fatal prefix) so a legitimate long markdown QA or
+    code report that mentions "error" in prose stays a success.
+    """
+    if str(job.state) != "success":
+        return None
+    result = getattr(job, "result", None)
+    if not isinstance(result, str):
+        return None
+    text = result.strip()
+    if not text:
+        return None
+
+    matched = bool(
+        _SOFT_BLOCKED_TOOL_RE.search(text)
+        or _SOFT_TOOL_NOT_FOUND_RE.search(text)
+    )
+    if not matched:
+        lowered = text.casefold()
+        matched = any(phrase in lowered for phrase in _SOFT_PHRASES)
+    if not matched:
+        matched = any(lowered.startswith(p) for p in _SOFT_PREFIXES)
+    if not matched:
+        return None
+
+    snippet = " ".join(text.split())
+    if len(snippet) > MAX_SOFT_SNIPPET_CHARS:
+        snippet = snippet[:MAX_SOFT_SNIPPET_CHARS].rstrip() + "..."
+    return snippet
+
+
 def build_wake_message(job: ParallelJob) -> str:
     """Wake content per state (D19-A errata: success -> collect the result).
 
@@ -224,15 +305,31 @@ def build_wake_message(job: ParallelJob) -> str:
     (``call_subordinate`` with the worker context, ``reset:false``).
     ``success``: collect instruction via ``parallel await/collect`` - WITHOUT
     any resume instruction (nothing is broken, the result sits uncollected).
+    A ``success`` whose ``result`` is a soft dispatch failure (issue #56) is
+    reported as an error instead of a success.
     """
     state = str(job.state)
     if state == "success":
-        # content 1:1 from the D19-A errata (no tool_name - keep the message
-        # short; the tool is visible in the job record anyway)
+        soft_error = _soft_dispatch_error(job)
+        if soft_error is None:
+            # content 1:1 from the D19-A errata (no tool_name - keep the message
+            # short; the tool is visible in the job record anyway)
+            return (
+                f"[parallel-watchdog] Job {job.id} finished successfully. "
+                "Collect the result via "
+                f"parallel await/collect job_ids=[{job.id}] (report in result)."
+            )
+        worker = str(job.worker_context_id or "").strip()
+        resume = (
+            f" (resume context_id={worker} reset:false if applicable)"
+            if worker
+            else ""
+        )
         return (
-            f"[parallel-watchdog] Job {job.id} finished successfully. "
-            "Collect the result via "
-            f"parallel await/collect job_ids=[{job.id}] (report in result)."
+            f"[parallel-watchdog] Job {job.id} ({job.tool_name}) finished with "
+            f"error (soft-fail in result): {soft_error}. Inspect result via "
+            f"parallel await/collect job_ids=[{job.id}] and handle failure"
+            f"{resume}."
         )
     label = STATE_LABELS.get(state, f"terminal state {state}")
     error = str(job.error or "").strip() or "no error details available"
@@ -535,6 +632,52 @@ def _wake(context: Any, job: ParallelJob) -> None:
     context.communicate(UserMessage(message=build_wake_message(job)))
 
 
+def _fingerprint(job: ParallelJob) -> dict[str, Any]:
+    """Incident fingerprint: state plus the completion timestamp.
+
+    ``completed_at`` distinguishes two distinct terminal incidents of the same
+    ``job_id`` (a job object cannot, but rehydration may rebuild one).
+    """
+    completed_at = getattr(job, "completed_at", None)
+    if isinstance(completed_at, bool) or not isinstance(completed_at, (int, float)):
+        completed_at = None
+    elif not math.isfinite(float(completed_at)):
+        completed_at = None
+    return {"state": job.state, "completed_at": completed_at}
+
+
+def _load_consumed(context: Any) -> dict[str, Any]:
+    """Read the persisted consumed-fingerprint map (never raises).
+
+    Garbage (non-dict data, non-dict entries) is dropped instead of trusted.
+    """
+    try:
+        raw = context.get_data(CONSUMED_KEY)
+    except Exception:  # noqa: BLE001 - a broken read must not break a tick
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    store: dict[str, Any] = {}
+    for job_id, entry in raw.items():
+        if isinstance(job_id, str) and isinstance(entry, dict):
+            store[job_id] = entry
+    return store
+
+
+def _is_consumed(store: Mapping[str, Any], job: ParallelJob) -> bool:
+    """True when this exact terminal incident was already woken."""
+    entry = store.get(job.id)
+    return isinstance(entry, dict) and entry == _fingerprint(job)
+
+
+def _save_consumed(context: Any, store: Mapping[str, Any]) -> None:
+    """Persist the consumed map (best-effort; the live loop must survive)."""
+    try:
+        context.set_data(CONSUMED_KEY, dict(store))
+    except Exception as exc:  # noqa: BLE001 - persistence is best-effort
+        _log(f"consumed-fingerprint store update failed: {exc}")
+
+
 async def tick(
     contexts: Iterable[Any] | None = None,
     context_get: Callable[[str], Any] | None = None,
@@ -601,6 +744,17 @@ async def tick(
         if not isinstance(jobs, dict):
             continue
 
+        # Issue #56: fingerprints persist across job-object rehydration. Prune
+        # entries whose job vanished from this registry so the store stays
+        # bounded (AC-2); a registry that shrank loses only gone job ids.
+        consumed = _load_consumed(context)
+        live_ids = {
+            entry.id for entry in jobs.values() if isinstance(entry, ParallelJob)
+        }
+        consumed = {
+            job_id: entry for job_id, entry in consumed.items() if job_id in live_ids
+        }
+
         base_limit = _resolve_limit_for_context(config_get, context)
 
         for job in list(jobs.values()):
@@ -627,6 +781,11 @@ async def tick(
             if getattr(job, WAKE_MARKER_ATTR, False) or getattr(
                 job, DROP_MARKER_ATTR, False
             ):
+                report.already_reported += 1
+                continue
+            # Issue #56: a rehydrated job object lost its transient marker, so
+            # the persisted fingerprint is the only reliable idempotency guard.
+            if _is_consumed(consumed, job):
                 report.already_reported += 1
                 continue
 
@@ -683,8 +842,14 @@ async def tick(
                 continue
 
             setattr(job, MARKER_ATTR, True)
+            consumed[job.id] = _fingerprint(job)
+            _save_consumed(context, consumed)
             report.woken += 1
             budget -= 1
+
+        # Persist the pruned map even on a wake-free tick so removed job ids
+        # do not linger in the context data (AC-2).
+        _save_consumed(context, consumed)
 
     return report
 
