@@ -318,6 +318,38 @@ def test_tc_wd_idle_02_resolve_idle_stream_timeout(config, expected) -> None:
     assert MODULE.resolve_idle_stream_timeout(config) == expected
 
 
+def test_tc_wd_idle_02b_idle_limit_resolver_reads_config_once() -> None:
+    """AC-1: ``_resolve_idle_limit_for_context`` mirrors the wall resolver.
+
+    One config read per call, ``None`` when the fuse is disabled and ``None``
+    (fail-open) when the config seam itself is broken - an unreliable probe
+    must never terminate a job.
+    """
+    reads: list[Any] = []
+
+    def cfg(context: Any) -> dict[str, Any]:
+        reads.append(context)
+        return {"idle_stream_timeout": 90}
+
+    sentinel = object()
+    assert MODULE._resolve_idle_limit_for_context(cfg, sentinel) == 90.0
+    assert reads == [sentinel]
+
+    reads.clear()
+    assert (
+        MODULE._resolve_idle_limit_for_context(
+            lambda _ctx: {"max_wall_seconds": 10, "idle_stream_timeout": None}, sentinel
+        )
+        is None
+    )
+
+    def broken(_context: Any) -> dict[str, Any]:
+        raise RuntimeError("config boom")
+
+    assert MODULE._resolve_idle_limit_for_context(broken, sentinel) is None
+    assert MODULE._resolve_idle_limit_for_context(None, sentinel) == 180.0
+
+
 def _idle_job(job_id: str = "idle-job", *, started_at: float = 100.0) -> ParallelJob:
     """Running job whose wall fuse is effectively off (idle fuse is tested)."""
     return _wall_job(job_id, started_at=started_at)
@@ -353,7 +385,8 @@ async def test_tc_wd_idle_03_stalled_job_is_killed_and_wakes_parent() -> None:
 
     assert job.state == "timeout"
     assert job.completed_at == 1000.0
-    assert "idle_stream_timeout" in str(job.error)
+    assert "Watchdog idle-stream timeout" in str(job.error)
+    assert "reset=false" in str(job.error)
     assert "900.0s" in str(job.error)
     assert "180.0s" in str(job.error)
     assert getattr(job, MODULE.IDLE_FUSE_MARKER_ATTR) is True

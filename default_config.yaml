@@ -2,3 +2,11 @@
 # A non-terminal job that reaches this elapsed time is terminated and
 # reported to its parent as a timeout. Set to null (or 0) to disable.
 max_wall_seconds: 3600
+
+# Stalled-LLM detector for non-terminal parallel jobs (v0.5.0).
+# A job that produced no LLM stream chunk, no tool activity and no PTY
+# shell output for this many seconds is terminated and reported to its
+# parent as a timeout. A job whose worker is actively executing a tool
+# (``loop_data.current_tool``) or running a PTY shell is never killed.
+# Set to null (or 0) to disable.
+idle_stream_timeout: 180.0
