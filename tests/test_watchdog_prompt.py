@@ -8,6 +8,7 @@ default config seam must actually read the plugin configuration, and a
 broken clock seam must never terminate a job.
 """
 import importlib.util
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -215,3 +216,379 @@ async def test_tc_pw_23_broken_clock_never_kills_jobs(broken_clock):
     assert report.timed_out == 0
     assert report.woken == 1
     assert len(parent.communicate_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# idle-stream fuse (v0.5.0, Gitea #60 Pillar 3 & #58)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _LoopDataStub:
+    """Minimal ``LoopData`` stub: only ``current_tool`` is probed."""
+
+    current_tool: Any = None
+
+
+@dataclass
+class _AgentStub:
+    """Stub ``Agent``: agent-scoped data store plus ``loop_data``."""
+
+    context: Any = None
+    loop_data: Any = None
+    data: dict[str, Any] = field(default_factory=dict)
+
+    def get_data(self, key: str, recursive: bool = True) -> Any:
+        return self.data.get(key)
+
+    def set_data(self, key: str, value: Any) -> None:
+        self.data[key] = value
+
+
+@dataclass
+class _WorkerContextStub:
+    """Stub worker context: kill counter, data store, live agent probes."""
+
+    id: str = "workerseam"
+    data: dict[str, Any] = field(default_factory=dict)
+    kill_calls: int = 0
+    streaming_agent: Any = None
+    agent0: Any = None
+    last_message: Any = None
+
+    def get_data(self, key: str, recursive: bool = True) -> Any:
+        return self.data.get(key)
+
+    def set_data(self, key: str, value: Any) -> None:
+        self.data[key] = value
+
+    def kill_process(self) -> None:
+        self.kill_calls += 1
+
+
+def _load_extension(rel_path: str, name: str) -> Any:
+    """Load a plugin extension module the way the framework loader does."""
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel_path)
+    assert spec is not None and spec.loader is not None
+    module: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _idle_config(**overrides: Any):
+    """Config seam: wall fuse off, idle fuse explicit (hermetic per test)."""
+    config: dict[str, Any] = {"max_wall_seconds": 0, "idle_stream_timeout": 180.0}
+    config.update(overrides)
+
+    def config_get(_context: Any) -> dict[str, Any]:
+        return dict(config)
+
+    return config_get
+
+
+def test_tc_wd_idle_01_default_config_declares_idle_timeout() -> None:
+    """AC-1: ``default_config.yaml`` ships the 180 s idle default."""
+    raw = yaml.safe_load((ROOT / "default_config.yaml").read_text(encoding="utf-8"))
+    assert raw["idle_stream_timeout"] == 180.0
+    assert raw["max_wall_seconds"] == 3600
+    assert MODULE.DEFAULT_IDLE_STREAM_SECONDS == 180.0
+    assert MODULE.STREAM_HEARTBEAT_KEY == "_watchdog_last_stream_at"
+    assert MODULE.IDLE_FUSE_MARKER_ATTR == "_watchdog_idle_fuse_fired"
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        pytest.param(None, 180.0, id="none-config"),
+        pytest.param({}, 180.0, id="missing-key"),
+        pytest.param({"idle_stream_timeout": None}, None, id="explicit-none"),
+        pytest.param({"idle_stream_timeout": 0}, None, id="zero-disables"),
+        pytest.param({"idle_stream_timeout": -5}, None, id="negative-disables"),
+        pytest.param({"idle_stream_timeout": 120}, 120.0, id="int-value"),
+        pytest.param({"idle_stream_timeout": 90.5}, 90.5, id="float-value"),
+        pytest.param({"idle_stream_timeout": "90"}, 90.0, id="numeric-string"),
+        pytest.param({"idle_stream_timeout": "abc"}, 180.0, id="garbage"),
+        pytest.param({"idle_stream_timeout": True}, 180.0, id="bool"),
+        pytest.param({"idle_stream_timeout": float("inf")}, 180.0, id="inf"),
+        pytest.param({"idle_stream_timeout": float("nan")}, 180.0, id="nan"),
+    ],
+)
+def test_tc_wd_idle_02_resolve_idle_stream_timeout(config, expected) -> None:
+    """AC-1: the resolver mirrors ``resolve_max_wall_seconds``."""
+    assert MODULE.resolve_idle_stream_timeout(config) == expected
+
+
+def test_tc_wd_idle_02b_idle_limit_resolver_reads_config_once() -> None:
+    """AC-1: ``_resolve_idle_limit_for_context`` mirrors the wall resolver.
+
+    One config read per call, ``None`` when the fuse is disabled and ``None``
+    (fail-open) when the config seam itself is broken - an unreliable probe
+    must never terminate a job.
+    """
+    reads: list[Any] = []
+
+    def cfg(context: Any) -> dict[str, Any]:
+        reads.append(context)
+        return {"idle_stream_timeout": 90}
+
+    sentinel = object()
+    assert MODULE._resolve_idle_limit_for_context(cfg, sentinel) == 90.0
+    assert reads == [sentinel]
+
+    reads.clear()
+    assert (
+        MODULE._resolve_idle_limit_for_context(
+            lambda _ctx: {"max_wall_seconds": 10, "idle_stream_timeout": None}, sentinel
+        )
+        is None
+    )
+
+    def broken(_context: Any) -> dict[str, Any]:
+        raise RuntimeError("config boom")
+
+    assert MODULE._resolve_idle_limit_for_context(broken, sentinel) is None
+    assert MODULE._resolve_idle_limit_for_context(None, sentinel) == 180.0
+
+
+def _idle_job(job_id: str = "idle-job", *, started_at: float = 100.0) -> ParallelJob:
+    """Running job whose wall fuse is effectively off (idle fuse is tested)."""
+    return _wall_job(job_id, started_at=started_at)
+
+
+def _idle_worker(**kwargs: Any) -> _WorkerContextStub:
+    """Worker context stub with a live agent (fresh LoopData, empty data)."""
+    agent = _AgentStub(loop_data=_LoopDataStub())
+    worker = _WorkerContextStub(agent0=agent, **kwargs)
+    agent.context = worker
+    return worker
+
+
+async def test_tc_wd_idle_03_stalled_job_is_killed_and_wakes_parent() -> None:
+    """AC-3: a stalled job past ``idle_stream_timeout`` becomes ``timeout``.
+
+    No stream heartbeat, no live tool, no PTY shell, wall fuse disabled:
+    the idle fuse must terminate the worker, stamp a descriptive error and
+    wake the parent exactly once with the ``reset:false`` resume hint.
+    """
+    job = _idle_job()
+    parent = _StubContext(id="parentseam")
+    parent.data[PARALLEL_JOBS_KEY] = {"idle": job}
+    worker = _idle_worker()
+
+    report = await MODULE.tick(
+        contexts=[parent],
+        context_get={"parentseam": parent, "workerseam": worker}.get,
+        config_get=_idle_config(),
+        now_fn=lambda: 1000.0,
+        workflow_wall_limit_fn=_no_workflow_extension,
+    )
+
+    assert job.state == "timeout"
+    assert job.completed_at == 1000.0
+    assert "Watchdog idle-stream timeout" in str(job.error)
+    assert "reset=false" in str(job.error)
+    assert "900.0s" in str(job.error)
+    assert "180.0s" in str(job.error)
+    assert getattr(job, MODULE.IDLE_FUSE_MARKER_ATTR) is True
+    assert worker.kill_calls == 1
+    assert report.timed_out == 1
+    assert report.woken == 1
+    assert len(parent.communicate_calls) == 1
+    wake_text = str(getattr(parent.communicate_calls[0], "message", ""))
+    assert "reset:false" in wake_text
+    assert "context_id=workerseam" in wake_text
+
+
+@pytest.mark.parametrize(
+    "stream_age",
+    [pytest.param(0.0, id="just-now"), pytest.param(179.0, id="within-limit")],
+)
+async def test_tc_wd_idle_04_fresh_stream_heartbeat_protects_job(stream_age) -> None:
+    """INV-WD-2: a fresh chunk heartbeat keeps a long stream alive."""
+    job = _idle_job()
+    parent = _StubContext(id="parentseam")
+    parent.data[PARALLEL_JOBS_KEY] = {"idle": job}
+    worker = _idle_worker()
+    worker.data[MODULE.STREAM_HEARTBEAT_KEY] = 1000.0 - stream_age
+
+    report = await MODULE.tick(
+        contexts=[parent],
+        context_get={"parentseam": parent, "workerseam": worker}.get,
+        config_get=_idle_config(),
+        now_fn=lambda: 1000.0,
+        workflow_wall_limit_fn=_no_workflow_extension,
+    )
+
+    assert job.state == "running"
+    assert job.completed_at is None
+    assert worker.kill_calls == 0
+    assert report.timed_out == 0
+    assert report.woken == 0
+
+
+async def test_tc_wd_idle_05_active_tool_never_killed() -> None:
+    """INV-WD-1: ``loop_data.current_tool`` blocks the idle fuse (pytest run)."""
+    job = _idle_job()
+    parent = _StubContext(id="parentseam")
+    parent.data[PARALLEL_JOBS_KEY] = {"idle": job}
+    worker = _idle_worker()
+    assert worker.agent0 is not None
+    worker.agent0.loop_data.current_tool = object()
+
+    report = await MODULE.tick(
+        contexts=[parent],
+        context_get={"parentseam": parent, "workerseam": worker}.get,
+        config_get=_idle_config(),
+        now_fn=lambda: 10000.0,
+        workflow_wall_limit_fn=_no_workflow_extension,
+    )
+
+    assert job.state == "running"
+    assert worker.kill_calls == 0
+    assert report.timed_out == 0
+
+
+@dataclass
+class _ShellStub:
+    """Stub ``ShellWrap``: only the ``running`` flag is probed."""
+
+    running: bool = True
+
+
+@dataclass
+class _CetStateStub:
+    """Stub ``code_execution_tool.State`` with one PTY shell."""
+
+    shells: dict[int, Any] = field(default_factory=dict)
+
+
+async def test_tc_wd_idle_06_active_pty_never_killed() -> None:
+    """INV-WD-1: a running ``_cet_state`` shell blocks the idle fuse."""
+    job = _idle_job()
+    parent = _StubContext(id="parentseam")
+    parent.data[PARALLEL_JOBS_KEY] = {"idle": job}
+    worker = _idle_worker()
+    assert worker.agent0 is not None
+    worker.agent0.set_data("_cet_state", _CetStateStub(shells={0: _ShellStub(True)}))
+
+    report = await MODULE.tick(
+        contexts=[parent],
+        context_get={"parentseam": parent, "workerseam": worker}.get,
+        config_get=_idle_config(),
+        now_fn=lambda: 10000.0,
+        workflow_wall_limit_fn=_no_workflow_extension,
+    )
+
+    assert job.state == "running"
+    assert worker.kill_calls == 0
+    assert report.timed_out == 0
+
+
+async def test_tc_wd_idle_07_idle_shell_does_not_protect_job() -> None:
+    """A finished PTY shell (``running=False``) is not an active-tool signal."""
+    job = _idle_job()
+    parent = _StubContext(id="parentseam")
+    parent.data[PARALLEL_JOBS_KEY] = {"idle": job}
+    worker = _idle_worker()
+    assert worker.agent0 is not None
+    worker.agent0.set_data("_cet_state", _CetStateStub(shells={0: _ShellStub(False)}))
+
+    report = await MODULE.tick(
+        contexts=[parent],
+        context_get={"parentseam": parent, "workerseam": worker}.get,
+        config_get=_idle_config(),
+        now_fn=lambda: 10000.0,
+        workflow_wall_limit_fn=_no_workflow_extension,
+    )
+
+    assert job.state == "timeout"
+    assert worker.kill_calls == 1
+    assert report.timed_out == 1
+
+
+@dataclass
+class _HeartbeatContextStub:
+    """Context stub for the chunk heartbeat hooks (stamp recorder)."""
+
+    stamps: list[tuple[str, Any]] = field(default_factory=list)
+    fail: bool = False
+
+    def set_data(self, key: str, value: Any) -> None:
+        if self.fail:
+            raise RuntimeError("context boom")
+        self.stamps.append((key, value))
+
+    def get_data(self, key: str, recursive: bool = True) -> Any:
+        for stamped_key, stamped_value in reversed(self.stamps):
+            if stamped_key == key:
+                return stamped_value
+        return None
+
+
+@dataclass
+class _HeartbeatAgentStub:
+    """Agent stub exposing only what the heartbeat hooks touch."""
+
+    context: Any = None
+
+
+_HEARTBEAT_HOOKS: tuple[tuple[str, str], ...] = (
+    (
+        "extensions/python/reasoning_stream_chunk/_10_watchdog_heartbeat.py",
+        "reasoning_stream_chunk",
+    ),
+    (
+        "extensions/python/response_stream_chunk/_10_watchdog_heartbeat.py",
+        "response_stream_chunk",
+    ),
+)
+
+
+async def _run_heartbeat(rel_path, name, stream_data, *, context=None, agent=None):
+    """Execute one heartbeat hook exactly like ``call_extensions_async``."""
+    module = _load_extension(rel_path, f"watchdog_heartbeat_{name}")
+    hook = module.Extension(agent=agent)
+    await hook.execute(stream_data=stream_data)
+
+
+async def test_tc_wd_idle_08_heartbeat_stamps_non_empty_chunk():
+    """AC-2: a non-empty chunk stamps ``_watchdog_last_stream_at`` (fresh)."""
+    for rel_path, name in _HEARTBEAT_HOOKS:
+        context = _HeartbeatContextStub()
+        agent = _HeartbeatAgentStub(context=context)
+        before = time.time()
+        await _run_heartbeat(
+            rel_path, name, {"chunk": "hello", "full": "hello"}, agent=agent
+        )
+        after = time.time()
+        assert len(context.stamps) == 1
+        key, value = context.stamps[0]
+        assert key == MODULE.STREAM_HEARTBEAT_KEY == "_watchdog_last_stream_at"
+        assert isinstance(value, float)
+        assert before <= value <= after
+
+
+async def test_tc_wd_idle_09_heartbeat_ignores_empty_chunk():
+    """AC-2: an empty/missing chunk must not refresh the heartbeat."""
+    for rel_path, name in _HEARTBEAT_HOOKS:
+        for stream_data in ({"chunk": "", "full": "text"}, {}, None):
+            context = _HeartbeatContextStub()
+            agent = _HeartbeatAgentStub(context=context)
+            await _run_heartbeat(rel_path, name, stream_data, agent=agent)
+            assert context.stamps == []
+
+
+async def test_tc_wd_idle_10_heartbeat_never_raises():
+    """HARD CONTRACT: a broken context/agent must never break the stream."""
+    for rel_path, name in _HEARTBEAT_HOOKS:
+        # No agent at all (the ``Extension.agent`` contract allows None).
+        await _run_heartbeat(rel_path, name, {"chunk": "x", "full": "x"}, agent=None)
+        # A context whose set_data raises must be swallowed by the hook.
+        broken = _HeartbeatContextStub(fail=True)
+        await _run_heartbeat(
+            rel_path,
+            name,
+            {"chunk": "x", "full": "x"},
+            agent=_HeartbeatAgentStub(context=broken),
+        )
+        assert broken.stamps == []
