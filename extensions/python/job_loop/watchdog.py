@@ -47,6 +47,7 @@ Python 3.12 annotation syntax is used throughout.
 import json
 import math
 import os
+import re
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -231,6 +232,72 @@ def _clip_error(error: str) -> str:
     return error[:MAX_ERROR_CHARS] + f" ...[truncated {cut} chars]"
 
 
+# Issue #56 (second half): a dispatch can fail WITHOUT raising an unhandled
+# exception into the job runner. ``_tool_access`` refusals, uninitialized tool
+# resolutions, ``RepairableException`` and malformed-dispatch envelopes come
+# back as ``job.result`` while ``job.state`` is still ``"success"`` - a blind
+# ``state == "success"`` check then tells the parent to "collect" a result that
+# is really an error. These patterns are anchored on the tool-dispatch wording
+# (tool name in quotes) or on a leading fatal prefix, so a normal report that
+# merely mentions the word "error" in prose never matches.
+_SOFT_BLOCKED_TOOL_RE = re.compile(
+    r"\bTool\s+[\x22\x27][^\x22\x27]*[\x22\x27]\s+is\s+blocked",
+    re.IGNORECASE,
+)
+_SOFT_TOOL_NOT_FOUND_RE = re.compile(
+    r"\bTool\s+[\x22\x27][^\x22\x27]*[\x22\x27]\s+not\s+found",
+    re.IGNORECASE,
+)
+_SOFT_PHRASES = (
+    "is blocked for agent profile",
+    "blocked by _tool_access",
+    "not found or could not be initialized",
+)
+_SOFT_PREFIXES = (
+    "error:",
+    "repairableexception:",
+    "critical error:",
+    "[system: error",
+)
+MAX_SOFT_SNIPPET_CHARS = 240
+
+
+def _soft_dispatch_error(job: ParallelJob) -> str | None:
+    """Return the soft-failure snippet of a ``success`` job, else ``None``.
+
+    Only job ``result`` text is inspected - never ``job.error`` (a normal
+    ``error``/``timeout``/``cancelled`` job is already reported as an error by
+    ``build_wake_message``). The match is deliberately narrow (dispatch
+    wording or a leading fatal prefix) so a legitimate long markdown QA or
+    code report that mentions "error" in prose stays a success.
+    """
+    if str(job.state) != "success":
+        return None
+    result = getattr(job, "result", None)
+    if not isinstance(result, str):
+        return None
+    text = result.strip()
+    if not text:
+        return None
+
+    matched = bool(
+        _SOFT_BLOCKED_TOOL_RE.search(text)
+        or _SOFT_TOOL_NOT_FOUND_RE.search(text)
+    )
+    if not matched:
+        lowered = text.casefold()
+        matched = any(phrase in lowered for phrase in _SOFT_PHRASES)
+    if not matched:
+        matched = any(lowered.startswith(p) for p in _SOFT_PREFIXES)
+    if not matched:
+        return None
+
+    snippet = " ".join(text.split())
+    if len(snippet) > MAX_SOFT_SNIPPET_CHARS:
+        snippet = snippet[:MAX_SOFT_SNIPPET_CHARS].rstrip() + "..."
+    return snippet
+
+
 def build_wake_message(job: ParallelJob) -> str:
     """Wake content per state (D19-A errata: success -> collect the result).
 
@@ -238,15 +305,31 @@ def build_wake_message(job: ParallelJob) -> str:
     (``call_subordinate`` with the worker context, ``reset:false``).
     ``success``: collect instruction via ``parallel await/collect`` - WITHOUT
     any resume instruction (nothing is broken, the result sits uncollected).
+    A ``success`` whose ``result`` is a soft dispatch failure (issue #56) is
+    reported as an error instead of a success.
     """
     state = str(job.state)
     if state == "success":
-        # content 1:1 from the D19-A errata (no tool_name - keep the message
-        # short; the tool is visible in the job record anyway)
+        soft_error = _soft_dispatch_error(job)
+        if soft_error is None:
+            # content 1:1 from the D19-A errata (no tool_name - keep the message
+            # short; the tool is visible in the job record anyway)
+            return (
+                f"[parallel-watchdog] Job {job.id} finished successfully. "
+                "Collect the result via "
+                f"parallel await/collect job_ids=[{job.id}] (report in result)."
+            )
+        worker = str(job.worker_context_id or "").strip()
+        resume = (
+            f" (resume context_id={worker} reset:false if applicable)"
+            if worker
+            else ""
+        )
         return (
-            f"[parallel-watchdog] Job {job.id} finished successfully. "
-            "Collect the result via "
-            f"parallel await/collect job_ids=[{job.id}] (report in result)."
+            f"[parallel-watchdog] Job {job.id} ({job.tool_name}) finished with "
+            f"error (soft-fail in result): {soft_error}. Inspect result via "
+            f"parallel await/collect job_ids=[{job.id}] and handle failure"
+            f"{resume}."
         )
     label = STATE_LABELS.get(state, f"terminal state {state}")
     error = str(job.error or "").strip() or "no error details available"
