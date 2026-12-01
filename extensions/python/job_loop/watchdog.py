@@ -24,6 +24,15 @@ for its own job (``wall_limit_seconds`` plus a grace window). Child forensics
 survive: the fuse never resets the worker context, never removes the child
 context and never deletes its chat or working tree.
 
+v0.4.2 (issue #56) persists the fingerprint of every terminal incident
+(``state`` + ``completed_at``) per context in
+``context.data["_parallel_watchdog_consumed"]``. The transient
+``wake_reported`` job attribute is lost whenever a job object is rehydrated
+(context data reload, process restart), which re-woke the parent for the same
+finished job on every sweep while it never collected. A consumed fingerprint
+suppresses that repeat wake even without the marker, and entries whose job id
+vanished from ``_parallel_jobs`` are pruned so the store stays bounded.
+
 HARD CONTRACT (the _roman_transport pattern): ``Extension.execute`` runs in
 the LIVE agent process - it must NEVER raise; every tick failure is logged
 and comes back on the next tick.
@@ -62,6 +71,11 @@ MARKER_ATTR = WAKE_MARKER_ATTR
 # cannot be resolved is dropped permanently and stamped with this marker so a
 # later tick cannot resend it to a wrong (fallback) context.
 DROP_MARKER_ATTR = "wake_dropped"
+# Issue #56: per-context persistence of consumed terminal incidents. The
+# transient job attribute is unreliable (job objects are rehydrated from
+# context data), so an already-woken incident is remembered by fingerprint
+# ``{job_id: {"state": ..., "completed_at": ...}}`` in the context data.
+CONSUMED_KEY = "_parallel_watchdog_consumed"
 MAX_WAKES_PER_TICK = 8
 MAX_ERROR_CHARS = 1000
 
@@ -535,6 +549,52 @@ def _wake(context: Any, job: ParallelJob) -> None:
     context.communicate(UserMessage(message=build_wake_message(job)))
 
 
+def _fingerprint(job: ParallelJob) -> dict[str, Any]:
+    """Incident fingerprint: state plus the completion timestamp.
+
+    ``completed_at`` distinguishes two distinct terminal incidents of the same
+    ``job_id`` (a job object cannot, but rehydration may rebuild one).
+    """
+    completed_at = getattr(job, "completed_at", None)
+    if isinstance(completed_at, bool) or not isinstance(completed_at, (int, float)):
+        completed_at = None
+    elif not math.isfinite(float(completed_at)):
+        completed_at = None
+    return {"state": job.state, "completed_at": completed_at}
+
+
+def _load_consumed(context: Any) -> dict[str, Any]:
+    """Read the persisted consumed-fingerprint map (never raises).
+
+    Garbage (non-dict data, non-dict entries) is dropped instead of trusted.
+    """
+    try:
+        raw = context.get_data(CONSUMED_KEY)
+    except Exception:  # noqa: BLE001 - a broken read must not break a tick
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    store: dict[str, Any] = {}
+    for job_id, entry in raw.items():
+        if isinstance(job_id, str) and isinstance(entry, dict):
+            store[job_id] = entry
+    return store
+
+
+def _is_consumed(store: Mapping[str, Any], job: ParallelJob) -> bool:
+    """True when this exact terminal incident was already woken."""
+    entry = store.get(job.id)
+    return isinstance(entry, dict) and entry == _fingerprint(job)
+
+
+def _save_consumed(context: Any, store: Mapping[str, Any]) -> None:
+    """Persist the consumed map (best-effort; the live loop must survive)."""
+    try:
+        context.set_data(CONSUMED_KEY, dict(store))
+    except Exception as exc:  # noqa: BLE001 - persistence is best-effort
+        _log(f"consumed-fingerprint store update failed: {exc}")
+
+
 async def tick(
     contexts: Iterable[Any] | None = None,
     context_get: Callable[[str], Any] | None = None,
@@ -601,6 +661,17 @@ async def tick(
         if not isinstance(jobs, dict):
             continue
 
+        # Issue #56: fingerprints persist across job-object rehydration. Prune
+        # entries whose job vanished from this registry so the store stays
+        # bounded (AC-2); a registry that shrank loses only gone job ids.
+        consumed = _load_consumed(context)
+        live_ids = {
+            entry.id for entry in jobs.values() if isinstance(entry, ParallelJob)
+        }
+        consumed = {
+            job_id: entry for job_id, entry in consumed.items() if job_id in live_ids
+        }
+
         base_limit = _resolve_limit_for_context(config_get, context)
 
         for job in list(jobs.values()):
@@ -627,6 +698,11 @@ async def tick(
             if getattr(job, WAKE_MARKER_ATTR, False) or getattr(
                 job, DROP_MARKER_ATTR, False
             ):
+                report.already_reported += 1
+                continue
+            # Issue #56: a rehydrated job object lost its transient marker, so
+            # the persisted fingerprint is the only reliable idempotency guard.
+            if _is_consumed(consumed, job):
                 report.already_reported += 1
                 continue
 
@@ -683,8 +759,14 @@ async def tick(
                 continue
 
             setattr(job, MARKER_ATTR, True)
+            consumed[job.id] = _fingerprint(job)
+            _save_consumed(context, consumed)
             report.woken += 1
             budget -= 1
+
+        # Persist the pruned map even on a wake-free tick so removed job ids
+        # do not linger in the context data (AC-2).
+        _save_consumed(context, consumed)
 
     return report
 

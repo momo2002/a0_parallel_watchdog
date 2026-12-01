@@ -442,6 +442,187 @@ async def test_tc_d19a_20_success_job_wakes_parent_with_collect_instructions():
     assert report2.woken == 0
     assert report2.already_reported == 1
 
+
+# ----------------------------------------------------------------------------
+# Issue #56: persistent consumed fingerprints per context (dedup + prune)
+# ----------------------------------------------------------------------------
+
+
+def _rehydrate(job: ParallelJob) -> ParallelJob:
+    """Rebuild a job object like a context-data reload would.
+
+    The rebuilt instance is equivalent except that every transient attribute
+    (``wake_reported``/``wake_dropped``) is gone - exactly the situation that
+    produced the #56 wake loop.
+    """
+    clone = make_job(
+        job_id=job.id,
+        state=job.state,
+        error=job.error,
+        worker_context_id=job.worker_context_id,
+        parent_context_id=job.parent_context_id,
+    )
+    clone.completed_at = job.completed_at
+    return clone
+
+
+async def test_tc_pw_22_consumed_fingerprint_persisted_after_first_wake():
+    """TC-PW-22 (#56 AC-1): the first wake stores the incident fingerprint
+    in ``context.data[CONSUMED_KEY]``."""
+    job = make_job(job_id="job-56-a", state="success", error=None)
+    job.completed_at = 1700.0
+    parent = context_with({"j1": job})
+    get = registry_of(parent).get
+
+    report = await WATCHDOG.tick(contexts=[parent], context_get=get)
+
+    assert report.woken == 1
+    assert len(parent.communicate_calls) == 1
+    consumed = parent.data[WATCHDOG.CONSUMED_KEY]
+    assert consumed == {"job-56-a": {"state": "success", "completed_at": 1700.0}}
+
+
+async def test_tc_pw_23_rehydrated_job_is_not_rewoken():
+    """TC-PW-23 (#56 AC-1, the regression): a job object rehydrated without
+    the transient marker must NOT be woken again - the persisted fingerprint
+    suppresses the repeat wake."""
+    job = make_job(job_id="job-56-b", state="error")
+    job.completed_at = 1701.0
+    parent = context_with({"j1": job})
+    get = registry_of(parent).get
+
+    report1 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+    assert report1.woken == 1
+    assert len(parent.communicate_calls) == 1
+
+    # Simulate a context-data reload: same registry, brand-new job object.
+    rebuilt = _rehydrate(job)
+    assert getattr(rebuilt, "wake_reported", False) is False
+    parent.data[PARALLEL_JOBS_KEY] = {"j1": rebuilt}
+
+    report2 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+    assert report2.woken == 0
+    assert report2.already_reported == 1
+    assert len(parent.communicate_calls) == 1
+
+    # A third sweep stays quiet as well (no wake loop).
+    rebuilt_again = _rehydrate(rebuilt)
+    parent.data[PARALLEL_JOBS_KEY] = {"j1": rebuilt_again}
+    report3 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+    assert report3.woken == 0
+    assert len(parent.communicate_calls) == 1
+
+
+async def test_tc_pw_24_new_terminal_incident_rewakes():
+    """TC-PW-24 (#56): the fingerprint is state + ``completed_at``, so a
+    genuinely new terminal incident of the same ``job_id`` wakes again."""
+    job = make_job(job_id="job-56-c", state="error")
+    job.completed_at = 1702.0
+    parent = context_with({"j1": job})
+    get = registry_of(parent).get
+
+    report1 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+    assert report1.woken == 1
+
+    newer = _rehydrate(job)
+    newer.completed_at = 1703.0
+    parent.data[PARALLEL_JOBS_KEY] = {"j1": newer}
+
+    report2 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+    assert report2.woken == 1
+    assert len(parent.communicate_calls) == 2
+
+
+async def test_tc_pw_25_consumed_entries_pruned_when_job_disappears():
+    """TC-PW-25 (#56 AC-2): fingerprints of jobs that vanished from the job
+    registry are pruned from the context data."""
+    job_a = make_job(job_id="job-56-d", state="success", error=None)
+    job_a.completed_at = 1704.0
+    job_b = make_job(job_id="job-56-e", state="error")
+    job_b.completed_at = 1705.0
+    parent = context_with({"a": job_a, "b": job_b})
+    get = registry_of(parent).get
+
+    report1 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+    assert report1.woken == 2
+    assert set(parent.data[WATCHDOG.CONSUMED_KEY]) == {"job-56-d", "job-56-e"}
+
+    # job-56-d disappears from the registry (collected/cleared by the parent).
+    parent.data[PARALLEL_JOBS_KEY] = {"b": _rehydrate(job_b)}
+
+    report2 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+    assert report2.woken == 0
+    assert set(parent.data[WATCHDOG.CONSUMED_KEY]) == {"job-56-e"}
+
+
+async def test_tc_pw_26_empty_registry_clears_consumed_store():
+    """TC-PW-26 (#56 AC-2): an emptied job registry prunes every stale entry
+    and does not resurrect a wake."""
+    job = make_job(job_id="job-56-f", state="timeout")
+    job.completed_at = 1706.0
+    parent = context_with({"j1": job})
+    get = registry_of(parent).get
+
+    assert (await WATCHDOG.tick(contexts=[parent], context_get=get)).woken == 1
+
+    parent.data[PARALLEL_JOBS_KEY] = {}
+    report = await WATCHDOG.tick(contexts=[parent], context_get=get)
+
+    assert report.woken == 0
+    assert report.errors == 0
+    assert parent.data[WATCHDOG.CONSUMED_KEY] == {}
+    assert len(parent.communicate_calls) == 1
+
+
+async def test_tc_pw_27_garbage_consumed_store_is_tolerated():
+    """TC-PW-27 (#56): a corrupt consumed store degrades to "nothing
+    consumed" (no exception, the wake still happens) and is rewritten clean."""
+    job = make_job(job_id="job-56-g", state="error")
+    job.completed_at = 1707.0
+    parent = context_with({"j1": job})
+    parent.data[WATCHDOG.CONSUMED_KEY] = {"junk": "not-a-dict", 5: {"x": 1}}
+    get = registry_of(parent).get
+
+    report = await WATCHDOG.tick(contexts=[parent], context_get=get)
+
+    assert report.woken == 1
+    assert report.errors == 0
+    assert parent.data[WATCHDOG.CONSUMED_KEY] == {
+        "job-56-g": {"state": "error", "completed_at": 1707.0}
+    }
+
+
+async def test_tc_pw_28_broken_consumed_store_cannot_break_the_tick():
+    """TC-PW-28 (#56): failing ``get_data``/``set_data`` on the consumed key
+    never raises out of the tick (live job_loop contract)."""
+
+    class BrokenStoreContext(StubContext):
+        """Stub whose consumed-key data access always fails."""
+
+        def get_data(self, key: str, recursive: bool = True) -> Any:
+            if key == WATCHDOG.CONSUMED_KEY:
+                raise RuntimeError("get boom")
+            return super().get_data(key, recursive)
+
+        def set_data(
+            self, key: str, value: Any, recursive: bool = True
+        ) -> None:
+            if key == WATCHDOG.CONSUMED_KEY:
+                raise RuntimeError("set boom")
+            return super().set_data(key, value, recursive)
+
+    job = make_job(job_id="job-56-h", state="error")
+    ctx = BrokenStoreContext(id="parent1")
+    ctx.data[PARALLEL_JOBS_KEY] = {"j1": job}
+
+    report = await WATCHDOG.tick(
+        contexts=[ctx], context_get=registry_of(ctx).get
+    )
+
+    assert report.woken == 1
+    assert report.errors == 0
+    assert len(ctx.communicate_calls) == 1
+
 # ----------------------------------------------------------------------------
 # system_prompt extension (_10_watchdog_prompt) — watchdog-first async dispatch
 # ----------------------------------------------------------------------------
@@ -606,11 +787,12 @@ def test_tc_pw_07_watchdog_first_section_preserved_verbatim():
     )
 
 
-def test_tc_pw_08_plugin_yaml_version_is_0_4_1():
-    """TC-PW-08: plugin.yaml advertises the release 0.4.1."""
+def test_tc_pw_08_plugin_yaml_version_is_0_4_2():
+    """TC-PW-08: plugin.yaml advertises the release 0.4.2 (#56)."""
     manifest = _PLUGIN_FILE.read_text(encoding="utf-8")
 
-    assert "version: 0.4.1" in manifest
+    assert "version: 0.4.2" in manifest
+    assert "version: 0.4.1" not in manifest
     assert "version: 0.4.0" not in manifest
     assert "version: 0.3.3" not in manifest
     assert "version: 0.3.2" not in manifest
