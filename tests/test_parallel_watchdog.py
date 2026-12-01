@@ -787,11 +787,12 @@ def test_tc_pw_07_watchdog_first_section_preserved_verbatim():
     )
 
 
-def test_tc_pw_08_plugin_yaml_version_is_0_4_2():
-    """TC-PW-08: plugin.yaml advertises the release 0.4.2 (#56)."""
+def test_tc_pw_08_plugin_yaml_version_is_0_4_3():
+    """TC-PW-08: plugin.yaml advertises the release 0.4.3 (#56 soft-fail)."""
     manifest = _PLUGIN_FILE.read_text(encoding="utf-8")
 
-    assert "version: 0.4.2" in manifest
+    assert "version: 0.4.3" in manifest
+    assert "version: 0.4.2" not in manifest
     assert "version: 0.4.1" not in manifest
     assert "version: 0.4.0" not in manifest
     assert "version: 0.3.3" not in manifest
@@ -1478,3 +1479,102 @@ def test_tc_pw_21_static_guards_for_extension_loading_and_config():
         f"plugin must not ship UI view/script files: {ui_offenders}"
     )
 
+
+# ----------------------------------------------------------------------------
+# Issue #56 (second half): soft dispatch failures in a "success" job
+# ----------------------------------------------------------------------------
+
+
+def _job_with_result(
+    result: str | None,
+    *,
+    job_id: str = "job-soft",
+    tool_name: str = "call_subordinate",
+    worker_context_id: str | None = "workerctx1",
+) -> ParallelJob:
+    """A job that finished as ``success`` but whose ``result`` is a soft
+    dispatch failure (blocked tool / uninitialized tool / error envelope)."""
+    job = make_job(
+        job_id=job_id,
+        state="success",
+        error=None,
+        worker_context_id=worker_context_id,
+    )
+    job.tool_name = tool_name
+    job.result = result
+    return job
+
+
+def test_tc_d19a_22_soft_blocked_tool_in_success_job_reports_as_error():
+    """TC-22 (#56): a ``_tool_access`` blocked tool returns its message as
+    ``job.result`` while ``job.state == "success"`` - the wake MUST report an
+    error (never "finished successfully")."""
+    job = _job_with_result(
+        'Tool "call_subordinate" is blocked for agent profile "qa-verifier".'
+    )
+
+    text = WATCHDOG.build_wake_message(job)
+
+    assert "finished with error" in text
+    assert "finished successfully" not in text
+    assert job.id in text
+    assert "parallel await/collect" in text
+    assert f"job_ids=[{job.id}]" in text
+    # worker hint is kept so the parent can resume the child context
+    assert "context_id=workerctx1" in text
+    assert "reset:false" in text
+
+
+
+async def test_tc_d19a_22b_soft_blocked_tool_wakes_via_tick_as_error():
+    """TC-22b (#56): the real tick path emits the same error wake for a
+    soft-failed ``success`` job (and stays idempotent)."""
+    job = _job_with_result(
+        'Tool "call_subordinate" is blocked for agent profile "qa-verifier".'
+    )
+    parent = context_with({"soft": job})
+    get = registry_of(parent).get
+
+    report = await WATCHDOG.tick(contexts=[parent], context_get=get)
+
+    assert len(parent.communicate_calls) == 1
+    tick_text = parent.communicate_calls[0].message
+    assert "finished with error" in tick_text
+    assert "finished successfully" not in tick_text
+    assert job.id in tick_text
+    assert report.woken == 1
+
+    report2 = await WATCHDOG.tick(contexts=[parent], context_get=get)
+    assert len(parent.communicate_calls) == 1
+    assert report2.woken == 0
+
+
+def test_tc_d19a_23_tool_not_found_and_error_prefix_report_as_error():
+    """TC-23 (#56): tool resolution failures and framework soft-error
+    envelopes in a success job also report as errors."""
+    cases = [
+        "Tool 'foo' not found or could not be initialized.",
+        "Error: broken dispatch",
+        "RepairableException: malformed tool call",
+        "Critical error: dispatch aborted",
+        "[SYSTEM: Error] tool dispatch failed",
+    ]
+    for result in cases:
+        job = _job_with_result(result)
+        text = WATCHDOG.build_wake_message(job)
+        assert "finished with error" in text, result
+        assert "finished successfully" not in text, result
+
+
+def test_tc_d19a_24_normal_markdown_report_mentioning_errors_stays_success():
+    """TC-24 (#56): a normal multi-line report that merely mentions the word
+    "error" in prose MUST still be reported as success (zero false positives)."""
+    job = _job_with_result(
+        "## QA Report\n0 errors found. Error handling verified."
+    )
+
+    text = WATCHDOG.build_wake_message(job)
+
+    assert "finished successfully" in text
+    assert "finished with error" not in text
+    assert "Collect the result" in text
