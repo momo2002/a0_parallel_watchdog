@@ -787,11 +787,12 @@ def test_tc_pw_07_watchdog_first_section_preserved_verbatim():
     )
 
 
-def test_tc_pw_08_plugin_yaml_version_is_0_4_3():
-    """TC-PW-08: plugin.yaml advertises the release 0.4.3 (#56 soft-fail)."""
+def test_tc_pw_08_plugin_yaml_version_is_0_5_0():
+    """TC-PW-08: plugin.yaml advertises the release 0.5.0 (#56 soft-fail)."""
     manifest = _PLUGIN_FILE.read_text(encoding="utf-8")
 
-    assert "version: 0.4.3" in manifest
+    assert "version: 0.5.0" in manifest
+    assert "version: 0.4.3" not in manifest
     assert "version: 0.4.2" not in manifest
     assert "version: 0.4.1" not in manifest
     assert "version: 0.4.0" not in manifest
