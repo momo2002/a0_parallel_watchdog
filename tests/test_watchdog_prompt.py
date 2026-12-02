@@ -78,6 +78,9 @@ class _StubContext:
     def get_data(self, key: str, recursive: bool = True) -> Any:
         return self.data.get(key, None)
 
+    def set_data(self, key: str, value: Any, recursive: bool = True) -> None:
+        self.data[key] = value
+
     def communicate(self, msg: Any, broadcast_level: int = 1) -> None:
         self.communicate_calls.append(msg)
 
@@ -592,3 +595,153 @@ async def test_tc_wd_idle_10_heartbeat_never_raises():
             agent=_HeartbeatAgentStub(context=broken),
         )
         assert broken.stamps == []
+
+# ---------------------------------------------------------------------------
+# ws-07: ``completed_at`` must survive the CancelledError race (idle fuse)
+#
+# Mirrors the wall-fuse regression: the idle fuse stamps ``completed_at = T1``,
+# the wake path persists ``{state, completed_at: T1}``, and the CancelledError
+# handler of ``_run_parallel_job`` rewrites both state/error AND
+# ``completed_at = T2``. Without restoring ``T1`` the rehydrated fingerprint
+# never matches the consumed one and the parent is woken twice (#56).
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _BusyContextStub(_StubContext):
+    """Parent stub with an explicit ``is_running`` busy probe (INV-Q1-2)."""
+
+    running: bool = False
+
+    def is_running(self) -> bool:
+        return self.running
+
+
+def _idle_rehydrate(job: ParallelJob) -> ParallelJob:
+    """Rebuild an idle-fuse job like a context-data reload would.
+
+    Transient ``_watchdog_*`` / ``wake_reported`` attributes vanish; only the
+    durable ``state``, ``error`` and ``completed_at`` survive.
+    """
+    clone = _wall_job(
+        job.id,
+        state=job.state,
+        started_at=100.0,
+        error=job.error,
+        worker_context_id=job.worker_context_id,
+        parent_context_id=job.parent_context_id,
+    )
+    clone.completed_at = job.completed_at
+    assert getattr(clone, "wake_reported", False) is False
+    assert getattr(clone, MODULE.IDLE_FUSE_MARKER_ATTR, False) is False
+    return clone
+
+
+async def test_tc_wd_idle_13_busy_parent_restores_idle_timeout_completed_at() -> None:
+    """TC-WD-IDLE-13a (ws-07, busy parent): the idle fuse stamps
+    ``completed_at = T1``; the CancelledError handler overwrites state, error
+    AND ``completed_at = T2``; the deferred tick restores ``T1``, wakes once
+    and persists ``T1`` in the consumed store."""
+    job = _idle_job("idle-ws07-busy")
+    parent = _BusyContextStub(id="parentseam", running=True)
+    parent.data[PARALLEL_JOBS_KEY] = {"idle": job}
+    worker = _idle_worker()
+    get = {"parentseam": parent, "workerseam": worker}.get
+
+    report1 = await MODULE.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=_idle_config(),
+        now_fn=lambda: 1000.0,
+        workflow_wall_limit_fn=_no_workflow_extension,
+    )
+
+    assert report1.timed_out == 1
+    assert report1.deferred == 1
+    assert report1.woken == 0
+    assert job.state == "timeout"
+    assert job.completed_at == 1000.0
+
+    # CancelledError handler inside the background coroutine overwrites it.
+    job.state = "cancelled"
+    job.error = "Parallel job was cancelled."
+    job.completed_at = 1100.0
+
+    parent.running = False
+    report2 = await MODULE.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=_idle_config(),
+        now_fn=lambda: 1010.0,
+        workflow_wall_limit_fn=_no_workflow_extension,
+    )
+
+    assert job.state == "timeout"
+    assert "Watchdog idle-stream timeout" in str(job.error)
+    assert job.completed_at == 1000.0
+    assert report2.woken == 1
+    assert len(parent.communicate_calls) == 1
+    stored = parent.data[MODULE.CONSUMED_KEY][job.id]
+    assert stored == {"state": "timeout", "completed_at": 1000.0}
+    assert getattr(job, "_watchdog_idle_fuse_completed_at") == 1000.0
+    assert MODULE.IDLE_FUSE_COMPLETED_AT_ATTR == "_watchdog_idle_fuse_completed_at"
+
+
+async def test_tc_wd_idle_14_rehydrated_idle_timeout_is_not_rewoken() -> None:
+    """TC-WD-IDLE-13b (ws-07, idle parent + rehydration): the wake fires in
+    tick 1 with ``T1``; the race overwrites ``completed_at = T2``; tick 2
+    restores ``T1``; a rehydrated job without transient markers produces no
+    duplicate wake in tick 3."""
+    job = _idle_job("idle-ws07-idle")
+    parent = _StubContext(id="parentseam")
+    parent.data[PARALLEL_JOBS_KEY] = {"idle": job}
+    worker = _idle_worker()
+    get = {"parentseam": parent, "workerseam": worker}.get
+
+    report1 = await MODULE.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=_idle_config(),
+        now_fn=lambda: 1000.0,
+        workflow_wall_limit_fn=_no_workflow_extension,
+    )
+
+    assert report1.woken == 1
+    assert len(parent.communicate_calls) == 1
+    assert parent.data[MODULE.CONSUMED_KEY][job.id]["completed_at"] == 1000.0
+
+    # The CancelledError handler overwrites state/error/completed_at = T2.
+    job.state = "cancelled"
+    job.error = "Parallel job was cancelled."
+    job.completed_at = 1100.0
+
+    report2 = await MODULE.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=_idle_config(),
+        now_fn=lambda: 1010.0,
+        workflow_wall_limit_fn=_no_workflow_extension,
+    )
+
+    assert job.state == "timeout"
+    assert job.completed_at == 1000.0
+    assert report2.woken == 0
+    assert report2.already_reported == 1
+    assert len(parent.communicate_calls) == 1
+
+    # Context-data reload: brand-new object, no transient markers at all.
+    rebuilt = _idle_rehydrate(job)
+    assert rebuilt.completed_at == 1000.0
+    parent.data[PARALLEL_JOBS_KEY] = {"idle": rebuilt}
+
+    report3 = await MODULE.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=_idle_config(),
+        now_fn=lambda: 1010.0,
+        workflow_wall_limit_fn=_no_workflow_extension,
+    )
+
+    assert report3.woken == 0
+    assert report3.already_reported == 1
+    assert len(parent.communicate_calls) == 1

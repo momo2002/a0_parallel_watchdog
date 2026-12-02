@@ -93,6 +93,9 @@ DEFAULT_MAX_WALL_SECONDS: float = 3600.0
 WORKFLOW_EXTENSION_GRACE_SECONDS: float = 300.0
 WALL_TIMEOUT_MARKER_ATTR = "_watchdog_wall_timed_out"
 WALL_TIMEOUT_ERROR_ATTR = "_watchdog_wall_timeout_error"
+# Issue #56 + ws-07: the CancelledError handler rewrites
+# ``job.completed_at``; the truthful fuse timestamp lives here.
+WALL_TIMEOUT_COMPLETED_AT_ATTR = "_watchdog_wall_timeout_completed_at"
 MAX_WORKFLOW_STATE_BYTES = 1024 * 1024
 
 DEFAULT_PROJECTS_ROOT = "/a0/usr/projects"
@@ -235,6 +238,8 @@ DEFAULT_IDLE_STREAM_SECONDS: float = 180.0
 STREAM_HEARTBEAT_KEY = "_watchdog_last_stream_at"
 IDLE_FUSE_MARKER_ATTR = "_watchdog_idle_fuse_fired"
 IDLE_FUSE_ERROR_ATTR = "_watchdog_idle_fuse_error"
+# Issue #56 + ws-07: symmetric guard for the idle fuse.
+IDLE_FUSE_COMPLETED_AT_ATTR = "_watchdog_idle_fuse_completed_at"
 CET_STATE_KEY = "_cet_state"
 
 
@@ -610,6 +615,9 @@ def _restore_wall_timeout_state(job: Any) -> None:
     saved_error = getattr(job, WALL_TIMEOUT_ERROR_ATTR, None)
     if saved_error:
         job.error = saved_error
+    saved_completed_at = getattr(job, WALL_TIMEOUT_COMPLETED_AT_ATTR, None)
+    if saved_completed_at is not None:
+        job.completed_at = saved_completed_at
 
 
 def _restore_idle_timeout_state(job: Any) -> None:
@@ -623,6 +631,9 @@ def _restore_idle_timeout_state(job: Any) -> None:
     saved_error = getattr(job, IDLE_FUSE_ERROR_ATTR, None)
     if saved_error:
         job.error = saved_error
+    saved_completed_at = getattr(job, IDLE_FUSE_COMPLETED_AT_ATTR, None)
+    if saved_completed_at is not None:
+        job.completed_at = saved_completed_at
 
 
 def _apply_wall_fuse(
@@ -666,6 +677,7 @@ def _apply_wall_fuse(
 
     setattr(job, WALL_TIMEOUT_MARKER_ATTR, True)
     setattr(job, WALL_TIMEOUT_ERROR_ATTR, error_msg)
+    setattr(job, WALL_TIMEOUT_COMPLETED_AT_ATTR, now)
     job.state = "timeout"
     job.error = error_msg
     if (
@@ -893,6 +905,7 @@ def _apply_idle_stream_timeout(
 
     setattr(job, IDLE_FUSE_MARKER_ATTR, True)
     setattr(job, IDLE_FUSE_ERROR_ATTR, error_msg)
+    setattr(job, IDLE_FUSE_COMPLETED_AT_ATTR, now)
     job.state = "timeout"
     job.error = error_msg
     if (
