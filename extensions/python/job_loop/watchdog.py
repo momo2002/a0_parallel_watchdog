@@ -93,6 +93,9 @@ DEFAULT_MAX_WALL_SECONDS: float = 3600.0
 WORKFLOW_EXTENSION_GRACE_SECONDS: float = 300.0
 WALL_TIMEOUT_MARKER_ATTR = "_watchdog_wall_timed_out"
 WALL_TIMEOUT_ERROR_ATTR = "_watchdog_wall_timeout_error"
+# Issue #56 + ws-07: the CancelledError handler rewrites
+# ``job.completed_at``; the truthful fuse timestamp lives here.
+WALL_TIMEOUT_COMPLETED_AT_ATTR = "_watchdog_wall_timeout_completed_at"
 MAX_WORKFLOW_STATE_BYTES = 1024 * 1024
 
 DEFAULT_PROJECTS_ROOT = "/a0/usr/projects"
@@ -219,6 +222,69 @@ def resolve_max_wall_seconds(
             f"using {DEFAULT_MAX_WALL_SECONDS:g}s"
         )
         return DEFAULT_MAX_WALL_SECONDS
+    if value <= 0:
+        return None
+    return value
+
+
+# --- idle-stream fuse (v0.5.0, Gitea #60 Pillar 3 & #58) -----------------
+# A long reasoning/response stream does not update ``last_message`` per
+# chunk (only ``hist_add_message`` does), so a stalled stream would look
+# identical to a healthy one. The chunk heartbeat extensions stamp
+# ``STREAM_HEARTBEAT_KEY`` on the worker context for every non-empty chunk;
+# the fuse below kills a job only when NEITHER the heartbeat NOR a message
+# NOR ``started_at`` is fresh, and never while a tool/PTY is running.
+DEFAULT_IDLE_STREAM_SECONDS: float = 180.0
+STREAM_HEARTBEAT_KEY = "_watchdog_last_stream_at"
+IDLE_FUSE_MARKER_ATTR = "_watchdog_idle_fuse_fired"
+IDLE_FUSE_ERROR_ATTR = "_watchdog_idle_fuse_error"
+# Issue #56 + ws-07: symmetric guard for the idle fuse.
+IDLE_FUSE_COMPLETED_AT_ATTR = "_watchdog_idle_fuse_completed_at"
+CET_STATE_KEY = "_cet_state"
+
+
+def resolve_idle_stream_timeout(
+    config: Mapping[str, Any] | None,
+) -> float | None:
+    """Resolve the stalled-LLM idle limit from the plugin config.
+
+    Mirrors :func:`resolve_max_wall_seconds`:
+
+    - missing config or a missing ``idle_stream_timeout`` key -> the default
+      ``DEFAULT_IDLE_STREAM_SECONDS`` (a fresh install is protected);
+    - explicit ``None`` -> ``None`` (fuse disabled);
+    - ``0`` or a negative value -> ``None`` (explicitly disabled);
+    - ``bool`` values are rejected (``bool`` is an ``int`` subclass) and
+      fall back to the default with a warning;
+    - non-numeric, non-finite values fall back to the default with a
+      warning, so a typo can never silently disable the fuse.
+    """
+    if config is None or "idle_stream_timeout" not in config:
+        return DEFAULT_IDLE_STREAM_SECONDS
+
+    raw = config["idle_stream_timeout"]
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        _log(
+            f"invalid idle_stream_timeout {raw!r} (bool); "
+            f"using {DEFAULT_IDLE_STREAM_SECONDS:g}s"
+        )
+        return DEFAULT_IDLE_STREAM_SECONDS
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        _log(
+            f"invalid idle_stream_timeout {raw!r}; "
+            f"using {DEFAULT_IDLE_STREAM_SECONDS:g}s"
+        )
+        return DEFAULT_IDLE_STREAM_SECONDS
+    if not math.isfinite(value):
+        _log(
+            f"non-finite idle_stream_timeout {raw!r}; "
+            f"using {DEFAULT_IDLE_STREAM_SECONDS:g}s"
+        )
+        return DEFAULT_IDLE_STREAM_SECONDS
     if value <= 0:
         return None
     return value
@@ -425,23 +491,47 @@ def _lookup_workflow_wall_limit(
         return None
 
 
-def _resolve_limit_for_context(
+def _resolve_limits_for_context(
     config_get: Callable[[Any], Mapping[str, Any] | None] | None,
     context: Any,
-) -> float | None:
-    """Resolve the fuse limit for one context; failures use the default."""
+) -> tuple[float | None, float | None]:
+    """Resolve ``(wall_limit, idle_limit)`` with ONE config read per context.
+
+    Both fuses share the plugin configuration, so reading it once per context
+    per tick keeps the config seam call count stable (one read per scanned
+    context) and guarantees both limits come from the same snapshot.
+
+    Failure policy differs by fuse on purpose: a broken seam keeps the
+    protective wall default (fail-closed) while the idle fuse degrades to
+    disabled (fail-open), because an unreliable probe must never terminate a
+    job that may be running a healthy long command.
+    """
     if config_get is None:
-        return DEFAULT_MAX_WALL_SECONDS
+        return DEFAULT_MAX_WALL_SECONDS, DEFAULT_IDLE_STREAM_SECONDS
     try:
         config = config_get(context)
     except Exception as exc:  # noqa: BLE001 - broken seam = safe default
         _log(f"config lookup failed; using the default wall limit ({exc})")
-        return DEFAULT_MAX_WALL_SECONDS
+        return DEFAULT_MAX_WALL_SECONDS, None
     try:
-        return resolve_max_wall_seconds(config)
+        wall_limit = resolve_max_wall_seconds(config)
     except Exception as exc:  # noqa: BLE001 - broken config = safe default
         _log(f"config resolution failed; using the default wall limit ({exc})")
-        return DEFAULT_MAX_WALL_SECONDS
+        wall_limit = DEFAULT_MAX_WALL_SECONDS
+    try:
+        idle_limit = resolve_idle_stream_timeout(config)
+    except Exception as exc:  # noqa: BLE001 - broken config = idle disabled
+        _log(f"idle config resolution failed; idle fuse disabled ({exc})")
+        idle_limit = None
+    return wall_limit, idle_limit
+
+
+def _resolve_limit_for_context(
+    config_get: Callable[[Any], Mapping[str, Any] | None] | None,
+    context: Any,
+) -> float | None:
+    """Resolve the wall-clock fuse limit for one context."""
+    return _resolve_limits_for_context(config_get, context)[0]
 
 
 def _effective_wall_limit(
@@ -525,6 +615,25 @@ def _restore_wall_timeout_state(job: Any) -> None:
     saved_error = getattr(job, WALL_TIMEOUT_ERROR_ATTR, None)
     if saved_error:
         job.error = saved_error
+    saved_completed_at = getattr(job, WALL_TIMEOUT_COMPLETED_AT_ATTR, None)
+    if saved_completed_at is not None:
+        job.completed_at = saved_completed_at
+
+
+def _restore_idle_timeout_state(job: Any) -> None:
+    """Restore the idle-timeout state overwritten by a ``CancelledError``.
+
+    Same failure mode as the wall fuse: killing ``deferred_task`` lets the
+    background coroutine write ``state = "cancelled"`` after the fuse already
+    stamped the truthful ``timeout`` state and the idle-fuse message.
+    """
+    job.state = "timeout"
+    saved_error = getattr(job, IDLE_FUSE_ERROR_ATTR, None)
+    if saved_error:
+        job.error = saved_error
+    saved_completed_at = getattr(job, IDLE_FUSE_COMPLETED_AT_ATTR, None)
+    if saved_completed_at is not None:
+        job.completed_at = saved_completed_at
 
 
 def _apply_wall_fuse(
@@ -568,6 +677,7 @@ def _apply_wall_fuse(
 
     setattr(job, WALL_TIMEOUT_MARKER_ATTR, True)
     setattr(job, WALL_TIMEOUT_ERROR_ATTR, error_msg)
+    setattr(job, WALL_TIMEOUT_COMPLETED_AT_ATTR, now)
     job.state = "timeout"
     job.error = error_msg
     if (
@@ -589,6 +699,236 @@ def _apply_wall_fuse(
 
     _log(f"job {getattr(job, 'id', '?')} {error_msg}")
     return True, elapsed
+
+
+# ---------------------------------------------------------------------------
+# idle-stream fuse helpers (v0.5.0)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_idle_limit_for_context(
+    config_get: Callable[[Any], Mapping[str, Any] | None] | None,
+    context: Any,
+) -> float | None:
+    """Resolve the idle-stream limit for one context.
+
+    Thin wrapper over :func:`_resolve_limits_for_context` so a caller that
+    only needs the idle limit still performs exactly ONE config read. Unlike
+    the wall fuse there is no protective fallback: a broken config seam
+    resolves to ``None`` (fuse disabled for this tick) so an unreliable
+    configuration can never terminate a job.
+    """
+    return _resolve_limits_for_context(config_get, context)[1]
+
+
+def _context_data_get(context: Any, key: str) -> Any:
+    """Read ``key`` from a context, tolerating fakes without ``get_data``."""
+    getter = getattr(context, "get_data", None)
+    if callable(getter):
+        try:
+            return getter(key)
+        except Exception:  # noqa: BLE001 - unreadable data = absent
+            return None
+    data = getattr(context, "data", None)
+    if isinstance(data, Mapping):
+        return data.get(key)
+    return None
+
+
+def _shell_is_running(shell: Any) -> bool:
+    """True when a ``ShellWrap``-shaped entry reports an active PTY."""
+    running = getattr(shell, "running", None)
+    if callable(running):  # pragma: no cover - defensive shape
+        try:
+            return bool(running())
+        except Exception:  # noqa: BLE001 - unknown state = not running
+            return False
+    return bool(running)
+
+
+def _agent_has_active_pty(agent: Any) -> bool:
+    """True when any ``_cet_state`` shell of the agent is still running."""
+    getter = getattr(agent, "get_data", None)
+    if not callable(getter):
+        return False
+    try:
+        state = getter(CET_STATE_KEY)
+    except Exception:  # noqa: BLE001 - unreadable state = no signal
+        return False
+    shells = getattr(state, "shells", None)
+    if not isinstance(shells, Mapping):
+        return False
+    return any(_shell_is_running(shell) for shell in shells.values())
+
+
+def _is_child_actively_executing_tool(worker_ctx: Any) -> bool:
+    """INV-WD-1: true while the worker runs a tool or an active PTY shell.
+
+    A long ``pytest``/build runs *inside* ``tool_execute``: while it runs,
+    ``loop_data.current_tool`` is set and a ``_cet_state`` shell is marked
+    ``running``. Both signals must block the idle fuse - a false kill of a
+    healthy long-running command is the worst possible failure mode.
+    """
+    if worker_ctx is None:
+        return False
+    for attribute in ("streaming_agent", "agent0"):
+        try:
+            agent = getattr(worker_ctx, attribute, None)
+        except Exception:  # noqa: BLE001 - broken probe = no signal
+            agent = None
+        if agent is None:
+            continue
+        loop_data = getattr(agent, "loop_data", None)
+        if getattr(loop_data, "current_tool", None) is not None:
+            return True
+        if _agent_has_active_pty(agent):
+            return True
+    return False
+
+
+def _coerce_timestamp(value: Any) -> float | None:
+    """Coerce a datetime/float timestamp to ``float`` seconds, else ``None``."""
+    if value is None or isinstance(value, bool):
+        return None
+    to_timestamp = getattr(value, "timestamp", None)
+    if callable(to_timestamp):
+        try:
+            result = float(to_timestamp())
+        except Exception:  # noqa: BLE001 - unusable datetime
+            return None
+        return result if math.isfinite(result) else None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _has_activity_probe(worker_ctx: Any) -> bool:
+    """INV-WD-3: true only when the worker exposes a child-activity source.
+
+    The idle fuse measures *child* activity (chunk heartbeat, history
+    message). A context that exposes neither a data store nor a
+    ``last_message`` cannot be probed at all - killing it would just be the
+    wall fuse under another name, so such a job is left alone.
+    """
+    if worker_ctx is None:
+        return False
+    if callable(getattr(worker_ctx, "get_data", None)):
+        return True
+    if isinstance(getattr(worker_ctx, "data", None), Mapping):
+        return True
+    return getattr(worker_ctx, "last_message", None) is not None
+
+
+def _last_child_activity_ts(job: Any, worker_ctx: Any) -> float:
+    """Latest activity timestamp: heartbeat, last message and job start.
+
+    Missing or unusable values are ignored; the job ``started_at`` (then
+    ``created_at``) is always a floor so a fresh job is never instantly
+    considered idle.
+    """
+    candidates: list[float] = []
+    for raw in (
+        getattr(job, "started_at", None),
+        getattr(job, "created_at", None),
+    ):
+        value = _coerce_timestamp(raw)
+        if value is not None:
+            candidates.append(value)
+    if worker_ctx is not None:
+        value = _coerce_timestamp(_context_data_get(worker_ctx, STREAM_HEARTBEAT_KEY))
+        if value is not None:
+            candidates.append(value)
+        value = _coerce_timestamp(getattr(worker_ctx, "last_message", None))
+        if value is not None:
+            candidates.append(value)
+    return max(candidates) if candidates else 0.0
+
+
+def _apply_idle_stream_timeout(
+    job: Any,
+    *,
+    now: float | None,
+    idle_limit: float | None,
+    context_get: Callable[[str], Any],
+) -> bool:
+    """Terminate a job whose worker stopped producing any activity.
+
+    Returns ``True`` when the job was terminated in this call. Never kills
+    when (INV-WD-1..4):
+
+    - the limit is disabled/broken (``None``);
+    - the clock seam is broken (``now is None``);
+    - the job is not ``running`` or was already stamped;
+    - the worker context cannot be resolved (cannot probe = do not kill);
+    - the worker is actively executing a tool or a PTY shell;
+    - the last activity is within the limit.
+    """
+    if now is None or idle_limit is None:
+        return False
+    if str(getattr(job, "state", "")) != "running":
+        return False
+    if getattr(job, IDLE_FUSE_MARKER_ATTR, False):
+        return False
+
+    worker_ctx = None
+    worker_id = getattr(job, "worker_context_id", None)
+    if isinstance(worker_id, str) and worker_id.strip():
+        try:
+            worker_ctx = context_get(worker_id.strip())
+        except Exception as exc:  # noqa: BLE001 - unprobeable = do not kill
+            _log(
+                f"idle worker lookup failed for {getattr(job, 'id', '?')}: {exc}"
+            )
+            return False
+    if worker_ctx is None:
+        return False
+    if not _has_activity_probe(worker_ctx):
+        return False
+
+    if _is_child_actively_executing_tool(worker_ctx):
+        return False
+
+    last_activity = _last_child_activity_ts(job, worker_ctx)
+    idle_for = now - last_activity
+    if idle_for <= idle_limit:
+        return False
+
+    error_msg = (
+        "Watchdog idle-stream timeout: no LLM stream chunks or tool activity "
+        f"for {idle_for:.1f}s > {idle_limit:.1f}s "
+        f"(resume context {worker_id} with reset=false)"
+    )
+    _kill_worker_process(job, context_get)
+    _kill_deferred_task(job)
+
+    setattr(job, IDLE_FUSE_MARKER_ATTR, True)
+    setattr(job, IDLE_FUSE_ERROR_ATTR, error_msg)
+    setattr(job, IDLE_FUSE_COMPLETED_AT_ATTR, now)
+    job.state = "timeout"
+    job.error = error_msg
+    if (
+        getattr(job, "started_at", None) is None
+        and getattr(job, "created_at", None) is not None
+    ):
+        job.started_at = job.created_at
+    job.completed_at = now
+
+    log_item = getattr(job, "log_item", None)
+    if log_item is not None:
+        update = getattr(log_item, "update", None)
+        if callable(update):
+            tool_name = getattr(job, "tool_name", "job")
+            try:
+                update(temp=False, heading=f"Parallel {tool_name} [timeout]")
+            except Exception as exc:  # noqa: BLE001 - UI log is best-effort
+                _log(
+                    f"idle log update failed for {getattr(job, 'id', '?')}: {exc}"
+                )
+
+    _log(f"job {getattr(job, 'id', '?')} {error_msg}")
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -755,7 +1095,7 @@ async def tick(
             job_id: entry for job_id, entry in consumed.items() if job_id in live_ids
         }
 
-        base_limit = _resolve_limit_for_context(config_get, context)
+        base_limit, idle_limit = _resolve_limits_for_context(config_get, context)
 
         for job in list(jobs.values()):
             if not isinstance(job, ParallelJob):
@@ -765,6 +1105,8 @@ async def tick(
             # the kill (CancelledError); restore the truthful state first.
             if getattr(job, WALL_TIMEOUT_MARKER_ATTR, False):
                 _restore_wall_timeout_state(job)
+            elif getattr(job, IDLE_FUSE_MARKER_ATTR, False):
+                _restore_idle_timeout_state(job)
             else:
                 killed, _elapsed = _apply_wall_fuse(
                     job,
@@ -774,6 +1116,16 @@ async def tick(
                     context_get,
                 )
                 if killed:
+                    report.timed_out += 1
+                # v0.5.0: stalled-LLM detector. Runs AFTER the wall fuse (a
+                # job past the hard limit is already terminal) and BEFORE the
+                # terminal-state check so the wake fires in the same tick.
+                elif _apply_idle_stream_timeout(
+                    job,
+                    now=now,
+                    idle_limit=idle_limit,
+                    context_get=context_get,
+                ):
                     report.timed_out += 1
 
             if job.state not in WAKE_STATES:

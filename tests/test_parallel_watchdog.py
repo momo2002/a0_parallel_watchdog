@@ -787,11 +787,12 @@ def test_tc_pw_07_watchdog_first_section_preserved_verbatim():
     )
 
 
-def test_tc_pw_08_plugin_yaml_version_is_0_4_3():
-    """TC-PW-08: plugin.yaml advertises the release 0.4.3 (#56 soft-fail)."""
+def test_tc_pw_08_plugin_yaml_version_is_0_5_0():
+    """TC-PW-08: plugin.yaml advertises the release 0.5.0 (#56 soft-fail)."""
     manifest = _PLUGIN_FILE.read_text(encoding="utf-8")
 
-    assert "version: 0.4.3" in manifest
+    assert "version: 0.5.0" in manifest
+    assert "version: 0.4.3" not in manifest
     assert "version: 0.4.2" not in manifest
     assert "version: 0.4.1" not in manifest
     assert "version: 0.4.0" not in manifest
@@ -1578,3 +1579,144 @@ def test_tc_d19a_24_normal_markdown_report_mentioning_errors_stays_success():
     assert "finished successfully" in text
     assert "finished with error" not in text
     assert "Collect the result" in text
+
+# ----------------------------------------------------------------------------
+# ws-07: ``completed_at`` must survive the CancelledError race (wall fuse)
+#
+# Real E2E race: the fuse stamps ``completed_at = T1`` and the wake path
+# persists the fingerprint ``{state, completed_at: T1}``. Killing the deferred
+# task lets the background coroutine write ``state="cancelled"`` AND
+# ``completed_at = T2``. The restore path must bring back the truthful ``T1``
+# as well, otherwise the rehydrated fingerprint (``T2``) never matches the
+# consumed one (``T1``) and the parent gets a duplicate wake (#56).
+# ----------------------------------------------------------------------------
+
+
+def _rehydrate_wall_job(job: ParallelJob) -> ParallelJob:
+    """Rebuild a wall-fuse job the way a context-data reload would.
+
+    Transient attributes (``wake_reported`` and every ``_watchdog_*`` marker)
+    are dropped; only the durable fields (``state``, ``error``,
+    ``completed_at``) survive the reload.
+    """
+    clone = make_wall_job(
+        job_id=job.id,
+        state=job.state,
+        worker_context_id=job.worker_context_id,
+        parent_context_id=job.parent_context_id,
+    )
+    clone.error = job.error
+    clone.completed_at = job.completed_at
+    assert getattr(clone, "wake_reported", False) is False
+    return clone
+
+
+async def test_tc_pw_38_busy_parent_restores_wall_timeout_completed_at():
+    """TC-PW-38 (ws-07, busy parent): the wall fuse stamps ``completed_at``
+    = ``T1``; the ``CancelledError`` handler overwrites state, error AND
+    ``completed_at`` = ``T2``; the deferred tick restores ``T1``, wakes once
+    and persists ``T1`` in the consumed store."""
+    deferred = DeferredStub(alive=True)
+    job = make_wall_job(job_id="job-ws07-wall-busy", deferred_task=deferred)
+    parent = BusyContext(id="parent1", running=True)
+    parent.data[PARALLEL_JOBS_KEY] = {"j1": job}
+    get = registry_of(parent).get
+
+    report1 = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=no_config,
+        now_fn=lambda: 3800.0,
+        workflow_wall_limit_fn=lambda job_id: None,
+    )
+
+    assert report1.timed_out == 1
+    assert report1.deferred == 1
+    assert report1.woken == 0
+    assert job.completed_at == 3800.0
+    assert deferred.kill_calls == 1
+
+    # CancelledError handler inside ``_run_parallel_job`` overwrites the job.
+    job.state = "cancelled"
+    job.error = "Parallel job was cancelled."
+    job.completed_at = 3900.0
+
+    parent.running = False
+    report2 = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=no_config,
+        now_fn=lambda: 3860.0,
+        workflow_wall_limit_fn=lambda job_id: None,
+    )
+
+    assert job.state == "timeout"
+    assert "exceeded max_wall_seconds" in str(job.error)
+    assert job.completed_at == 3800.0
+    assert report2.woken == 1
+    assert len(parent.communicate_calls) == 1
+    stored = parent.data[WATCHDOG.CONSUMED_KEY][job.id]
+    assert stored == {"state": "timeout", "completed_at": 3800.0}
+
+    # The fuse persists the truthful timestamp under a dedicated attribute.
+    assert getattr(job, "_watchdog_wall_timeout_completed_at") == 3800.0
+    assert WATCHDOG.WALL_TIMEOUT_COMPLETED_AT_ATTR == (
+        "_watchdog_wall_timeout_completed_at"
+    )
+
+
+async def test_tc_pw_39_rehydrated_wall_timeout_is_not_rewoken():
+    """TC-PW-39 (ws-07, idle parent + rehydration): the wake fires in tick 1
+    with ``T1``; the race overwrites ``completed_at`` = ``T2``; tick 2
+    restores ``T1``; a rehydrated job without transient markers produces no
+    duplicate wake in tick 3."""
+    job = make_wall_job(job_id="job-ws07-wall-idle", deferred_task=DeferredStub())
+    parent = context_with({"j1": job})
+    get = registry_of(parent).get
+
+    report1 = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=no_config,
+        now_fn=lambda: 3800.0,
+        workflow_wall_limit_fn=lambda job_id: None,
+    )
+
+    assert report1.woken == 1
+    assert len(parent.communicate_calls) == 1
+    assert parent.data[WATCHDOG.CONSUMED_KEY][job.id]["completed_at"] == 3800.0
+
+    # CancelledError handler overwrites state/error/completed_at = T2.
+    job.state = "cancelled"
+    job.error = "Parallel job was cancelled."
+    job.completed_at = 3900.0
+
+    report2 = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=no_config,
+        now_fn=lambda: 3860.0,
+        workflow_wall_limit_fn=lambda job_id: None,
+    )
+
+    assert job.completed_at == 3800.0
+    assert report2.woken == 0
+    assert report2.already_reported == 1
+    assert len(parent.communicate_calls) == 1
+
+    # Context-data reload: brand-new object, no transient markers at all.
+    rebuilt = _rehydrate_wall_job(job)
+    assert rebuilt.completed_at == 3800.0
+    parent.data[PARALLEL_JOBS_KEY] = {"j1": rebuilt}
+
+    report3 = await WATCHDOG.tick(
+        contexts=[parent],
+        context_get=get,
+        config_get=no_config,
+        now_fn=lambda: 3860.0,
+        workflow_wall_limit_fn=lambda job_id: None,
+    )
+
+    assert report3.woken == 0
+    assert report3.already_reported == 1
+    assert len(parent.communicate_calls) == 1
